@@ -354,9 +354,10 @@ test("a sketch needs one flat face", async () => {
       return true;
     });
   const split = box(40, 20, 5).named("base").cut(box(5, 30, 10).named("slot"));
-  await fails(extrude(circle(1), 3, onFace(split, "base.top")), "AMBIGUOUS_FACE", /base\.top~2/);
+  await fails(extrude(circle(1), 3, onFace(split, "base.top")), "AMBIGUOUS_FACE", /base\.top~1, base\.top~2/);
   await fails(extrude(circle(1), 3, onFace(split, "nope")), "EMPTY_SELECTION", /base\.top/);
   await fails(extrude(circle(1), 3, onFace(cylinder(5, 5).named("c"), "c.side")), "FACE_NOT_FLAT", /flat/);
+  await facesOf(extrude(circle(1), 3, onFace(split, "base.top~1")));
   const piece = await facesOf(extrude(circle(1), 3, onFace(split, "base.top~2")).named("p"));
   assert.equal(Math.abs(piece.faces.find((f) => f.id === "p.top")!.center[0]), 11.25);
 });
@@ -599,6 +600,29 @@ test("a solid offset grows or shrinks every face", async () => {
   assert.ok(grown.faces.some((f) => f.id === "b.top"));
   closeTo((await facesOf(box(10, 10, 10).named("b").offset(-1))).volume, 512);
   assert.throws(() => box(1, 1, 1).offset(0), /non-zero/);
+});
+
+test("emboss wraps a sketch onto a curved face by distance along it", async () => {
+  const tube = cylinder(10, 20).named("t").cut(cylinder(8, 30).named("in").translate(0, 0, -5));
+  const full = Math.PI * 36 * 20;
+  // A 10 by 6 slot is a tenth of the radius around, so it removes 1 radian of the wall over 6 high.
+  const slot = await facesOf(tube.emboss(rect(10, 6), "t.side", -3).named("e"));
+  closeTo(slot.volume, full - 18 * 6, 1e-4);
+  assert.ok(["e.side[0]", "e.side[1]", "e.side[2]", "e.side[3]"].every((id) => slot.faces.some((f) => f.id === id)));
+  // Across the seam, and past the top edge, where the cylinder runs on.
+  closeTo((await facesOf(tube.emboss(rect(10, 6), "t.side", -3, { at: [Math.PI * 10, 0] }))).volume, full - 108, 1e-4);
+  closeTo((await facesOf(tube.emboss(rect(10, 6), "t.side", -3, { at: [0, 8] }))).volume, full - 18 * 5, 1e-4);
+  const up = await facesOf(tube.emboss(circle(3), "t.side", 1).named("b"));
+  closeTo(up.volume, full + 9 * Math.PI * 1.05, 1e-4);
+  assert.ok(up.faces.some((f) => f.id === "b.top"));
+  const down = await facesOf(tube.emboss(circle(3), "t.side", -1).named("b"));
+  closeTo(down.volume, full - 9 * Math.PI * 0.95, 1e-4);
+  assert.ok(down.faces.some((f) => f.id === "b.floor"));
+  await assert.rejects(build(part("P", () => sphere(10).named("s").emboss(circle(3), "s.side", -1, { at: [0, 20] }))()), (e: CadError) => e.code === "BAD_PROFILE");
+  // A spline face stops at its edges.
+  const flare = loft([{ profile: circle(10), on: plane([0, 0, 0]) }, { profile: circle(14), on: plane([0, 0, 10]) }, { profile: circle(12), on: plane([0, 0, 20]) }]).named("l");
+  await assert.rejects(build(part("P", () => flare.emboss(rect(40, 40), "l.side", -1))()), (e: CadError) => e.code === "BAD_PROFILE" && /extend the face/.test(e.hint ?? ""));
+  assert.throws(() => tube.emboss(circle(1), "t.side", 0), /non-zero/);
 });
 
 test("a spline reports bad input where it was written", () => {

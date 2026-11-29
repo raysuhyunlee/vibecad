@@ -31,13 +31,14 @@ const Plate = part("Plate", (p: { hole: number }) => ({
 export default Plate({ hole: 3 });
 ```
 
-Sketch on a named face, sweep along a spine, or loft through sections.
+Sketch on a named face, sweep along a spine, loft through sections, or wrap a sketch onto a curved face.
 
 ```ts
 const base = box(40, 20, 5).named("base");
 const post = extrude(circle(3), 10, onFace(base, "base.top")).named("post");
 const pipe = sweep(circle(1), spine([0, 0, 0]).line([0, 0, 20]).tangentArc([0, 10, 30])).named("pipe");
 const neck = loft([{ profile: rect(20, 20), on: plane([0, 0, 0]) }, { profile: circle(5), on: plane([0, 0, 30]) }]).named("neck");
+const vent = neck.emboss(roundedRect(6, 3, 1), "neck.side[0]", -2).named("vent");
 ```
 
 Standard and shared parts come from libraries, folders of instances: `import bolt from "lib:std/bolt-m3x8"`. Factories that make them come from factory folders: `import { bearing } from "factory:std"`. Add your own as folders in the project's `libs/` or `factories/`, or in `~/.vibecad/`.

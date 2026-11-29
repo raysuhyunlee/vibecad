@@ -407,7 +407,7 @@ let opCounts = new Map<string, number>();
 export type OpName =
   | "box" | "cylinder" | "cone" | "sphere" | "knurl" | "thread" | "extrude" | "revolve" | "railRevolve" | "sweep" | "loft" | "importStep"
   | "union" | "cut" | "intersect"
-  | "fillet" | "chamfer" | "shell" | "offset"
+  | "fillet" | "chamfer" | "shell" | "offset" | "emboss"
   | "translate" | "rotate" | "mirror" | "scale";
 
 /** An immutable graph node. Every method returns a new Solid. */
@@ -469,6 +469,16 @@ export class Solid {
   offset(distance: number): Solid {
     if (!Number.isFinite(distance) || distance === 0) throw new Error(`offset: distance must be a non-zero number, got ${distance}`);
     return new Solid("offset", { distance }, [this]);
+  }
+  /**
+   * Wraps a sketch onto the named face and cuts it into the solid, or raises it, along the face's normal.
+   * The sketch is the face unrolled: x is distance along the surface in one parameter direction, y in the other.
+   * The origin is the middle of the face's parameter range, moved by `at`; x follows the plane rule, snapped to the nearer
+   * direction. A negative depth cuts. Faces: per profile segment its name or side[i], and floor or top.
+   */
+  emboss(profile: Profile, face: string, depth: number, opts: { x?: Axis | Vec3; at?: Pt } = {}): Solid {
+    if (!Number.isFinite(depth) || depth === 0) throw new Error(`emboss: depth must be a non-zero number, got ${depth}`);
+    return new Solid("emboss", { profile, face, depth, ...(opts.x && { x: toVec(opts.x) }), ...(opts.at && { at: opts.at }) }, [this]);
   }
   translate(x: number, y: number, z: number): Solid {
     return new Solid("translate", { x, y, z }, [this]);

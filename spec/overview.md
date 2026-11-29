@@ -60,7 +60,7 @@
 - sketching on a face: `onFace(solid, face, { x, at })` works wherever a plane does, and stays on the face when the solid's dimensions change
 - `face` is a face id of that solid at that feature; +z points out of the solid, and the origin is the center of the face's outline, moved by `at` in sketch units, so a hole does not move it
 - x follows the plane rule; a sketch going into the solid has a negative height
-- a curved face is `FACE_NOT_FLAT`; a face split in pieces is `AMBIGUOUS_FACE`, and its hint lists the ids such as `base.top~2`
+- a curved face is `FACE_NOT_FLAT`; a face split in pieces is `AMBIGUOUS_FACE`, and its hint lists the ids `base.top~1`, `base.top~2`; plain `base.top` names every piece
 - `spine(start)` builds an open 3D curve: `line(to) arc(through, to) tangentArc(to) spline(through)`; `helix(radius, pitch, height, { left })` runs about +z from `[radius, 0, 0]`
 - `sweep(profile, spine, { x })` puts the sketch's origin on the spine's start, with +z along the spine, and x follows the plane rule; to place a helix, move the solid
 - a sweep keeps its profile from twisting and miters sharp corners; on a helix the profile turns with the curve
@@ -75,7 +75,13 @@
 - `round(r)` rounds the corner at the current point, against lines or arcs; to round the start, end on it with an explicit `line(start)`
 - bad geometry stops at the call: an arc end off its circle, a round that does not fit or has no corner
 - `outerTangent(c1, r1, c2, r2, side)` gives the touch points of a line tangent to two circles
-- features: `union cut intersect fillet chamfer shell offset translate rotate mirror scale`
+- features: `union cut intersect fillet chamfer shell offset emboss translate rotate mirror scale`
+- `solid.emboss(profile, face, depth, { x, at })` wraps a sketch onto a face of any shape and thickens it along the face's normal, cutting when depth is negative and adding when positive; a cut through a wall needs a depth past it
+- the sketch is the face unrolled: x is distance along the surface in one parameter direction, then y in the other, so it is exact on a face that bends one way, such as a cylinder or a cone, and stretches slightly on one that bends both ways
+- the origin is the middle of the face's parameter range, moved by `at`; x follows the plane rule in the tangent plane there, snapped to the nearer parameter direction, and y is the normal cross x
+- a sketch crosses a closed face's seam, and runs past an edge of a plane, cylinder or cone, whose surface runs on; past the edge of any other face, or where a face closes up, such as a pole, or when it does not wrap as one patch, it is `BAD_PROFILE`; to open the edge of a NURBS face, extend the face past it and cut the extra off
+- emboss walls take their segment's name, and the far face is `floor` for a cut and `top` for a raise
+- an emboss on a NURBS face can take seconds, because the kernel intersects its walls with the solid's spline faces
 - `solid.offset(distance)` moves every face out, or in when negative, rounding edges as they grow; faces keep their names, and new round faces take the feature's; one that does not leave one valid solid is `BAD_SHAPE`
 - `solid.scale(sx, sy, sz, origin)` scales about origin, one factor scaling evenly; factors are positive, so flip with `mirror`; an uneven scale turns analytic faces into splines, but faces keep their names
 - structure: `part assembly port mate revolute slider named place`; `part` and `assembly` define factories, and each call makes one instance
@@ -333,3 +339,4 @@
 - 2026-11-29: add `railRevolve`, solid `offset` and `scale`
 - 2026-11-29: build splines with given tangents without OCCT's end-tangent scaling bug
 - 2026-11-29: miter refused fillets where two selected edges meet at a corner
+- 2026-11-29: add `emboss`; accept `~1` for a split face's first piece

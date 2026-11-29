@@ -536,24 +536,7 @@ class Evaluator {
   sketchPlane(n: Solid, on: Plane | FaceRef | undefined): Plane | undefined {
     if (!on || !("face" in on)) return on;
     const k = this.k;
-    const e = this.eval(on.solid);
-    const seen = new Map<string, number>();
-    const listed = this.faces(e.shape).flatMap((f) => {
-      const name = e.tags.get(this.hash(f))?.name;
-      if (name === undefined) return [];
-      const count = (seen.get(name) ?? 0) + 1;
-      seen.set(name, count);
-      return [{ f, name, id: count === 1 ? name : `${name}~${count}` }];
-    });
-    const found = listed.filter((x) => x.id === on.face || x.name === on.face);
-    if (found.length === 0) throw this.noMatch(n, `face ${on.face}`, e);
-    if (found.length > 1) {
-      throw new CadError(
-        "AMBIGUOUS_FACE", `${on.face} was split into ${found.length} faces`, n.src,
-        `Pick one: ${found.map((x) => x.id).join(", ")}`,
-      );
-    }
-    const f = found[0]!.f;
+    const f = this.namedFace(n, this.eval(on.solid), on.face);
     if (k.surfaceType(f) !== "plane") {
       throw new CadError("FACE_NOT_FLAT", `${on.face} is a ${k.surfaceType(f)} face, so it cannot hold a sketch`, n.src, "Pick a flat face, or use plane() with numbers.");
     }
@@ -569,10 +552,174 @@ class Evaluator {
     return { at, z, ...(on.x && { x: on.x }) };
   }
 
+  /** The one face of e with this id or name. */
+  namedFace(n: Solid, e: Evaluated, id: string): ShapeHandle {
+    const seen = new Map<string, number>();
+    const listed = this.faces(e.shape).flatMap((f) => {
+      const name = e.tags.get(this.hash(f))?.name;
+      if (name === undefined) return [];
+      const count = (seen.get(name) ?? 0) + 1;
+      seen.set(name, count);
+      return [{ f, name, id: count === 1 ? name : `${name}~${count}` }];
+    });
+    // The first piece's id is its bare name, which also names every piece, so it is also "~1".
+    const found = listed.filter((x) => x.id === id || x.name === id || (x.id === x.name && `${x.id}~1` === id));
+    if (found.length === 0) throw this.noMatch(n, `face ${id}`, e);
+    if (found.length > 1) {
+      throw new CadError(
+        "AMBIGUOUS_FACE", `${id} was split into ${found.length} faces`, n.src,
+        `Pick one: ${found.map((x) => (x.id === x.name ? `${x.id}~1` : x.id)).join(", ")}`,
+      );
+    }
+    return found[0]!.f;
+  }
+
   /** The face's outward normal at the surface point nearest p. */
   normalAt(f: ShapeHandle, p: Vec3): Vec3 {
     const { u, v } = this.k.uvFromPoint(f, vec(p));
     return norm(tuple(this.k.surfaceNormal(f, u, v)));
+  }
+
+  /**
+   * The face unrolled: maps a sketch point to the surface point that far from the origin, walking along one parameter
+   * direction for x and then the other for y. Exact on a surface that bends one way, such as a cylinder or a cone.
+   */
+  unroll(n: Solid, f: ShapeHandle, face: string, x: Vec3 | undefined) {
+    const k = this.k;
+    const b = k.uvBounds(f);
+    const lo = [b.uMin, b.vMin], hi = [b.uMax, b.vMax];
+    const o = [(b.uMin + b.uMax) / 2, (b.vMin + b.vMax) / 2];
+    const at = (t: number[]) => tuple(k.pointOnSurface(f, t[0]!, t[1]!));
+    const length = (a: Vec3, c: Vec3) => Math.hypot(...sub(a, c));
+    const closed = [0, 1].map((i) => {
+      const a = [...o], c = [...o];
+      a[i] = lo[i]!;
+      c[i] = hi[i]!;
+      return length(at(a), at(c)) < 1e-7;
+    });
+    // These surfaces run on past the face, so a sketch may reach past its edges; others stop at them, since an outline
+    // held along a face edge makes a patch the kernel cannot always build.
+    const runsOn = ["plane", "cylinder", "cone"].includes(k.surfaceType(f));
+    const point = (t: number[]) => at(t.map((p, i) => (closed[i] ? lo[i]! + ((((p - lo[i]!) % (hi[i]! - lo[i]!)) + (hi[i]! - lo[i]!)) % (hi[i]! - lo[i]!)) : p)));
+    const tangent = (i: number) => {
+      const h = (hi[i]! - lo[i]!) * 1e-5, a = [...o], c = [...o];
+      a[i] = a[i]! - h;
+      c[i] = c[i]! + h;
+      return norm(sub(at(c), at(a)));
+    };
+    const z = norm(tuple(k.surfaceNormal(f, o[0]!, o[1]!)));
+    const flat = (v: Vec3) => sub(v, scale(z, dot(z, v)));
+    if (x && Math.hypot(...flat(x)) < 1e-9 * Math.hypot(...x)) {
+      throw new CadError("BAD_PLANE", `x [${x}] is along the normal of ${face} at the sketch origin`, n.src, "Choose an x that lies along the face.");
+    }
+    const wantX = norm(x ? flat(x) : Math.hypot(...flat([1, 0, 0])) > 1e-6 ? flat([1, 0, 0]) : flat([0, 1, 0]));
+    const t = [tangent(0), tangent(1)];
+    const ix = Math.abs(dot(t[0]!, wantX)) >= Math.abs(dot(t[1]!, wantX)) ? 0 : 1, iy = 1 - ix;
+    const sx = Math.sign(dot(t[ix]!, wantX));
+    const sy = Math.sign(dot(t[iy]!, cross(z, scale(t[ix]!, sx))));
+    // Walks distance d along parameter i from t0, in steps short enough that chords match the arc.
+    const walk = (t0: number[], i: number, d: number) => {
+      if (d === 0) return t0;
+      const steps = 2048, dt = (Math.sign(d) * (i === ix ? sx : sy) * (hi[i]! - lo[i]!)) / steps;
+      let cur = [...t0], p = point(cur), gone = 0;
+      for (let s = 0; s < 8 * steps && gone < Math.abs(d); s++) {
+        const next = [...cur];
+        next[i] = next[i]! + dt;
+        if (!closed[i] && !runsOn && (next[i]! < lo[i]! || next[i]! > hi[i]!)) return undefined;
+        const q = point(next), step = length(p, q);
+        if (gone + step >= Math.abs(d)) {
+          next[i] = cur[i]! + (dt * (Math.abs(d) - gone)) / step;
+          return next;
+        }
+        [cur, p, gone] = [next, q, gone + step];
+      }
+      return undefined;
+    };
+    return {
+      origin: o,
+      normal: z,
+      map: (px: number, py: number): Vec3 => {
+        const along = walk(o, ix, px), to = along && walk(along, iy, py);
+        if (!to) {
+          throw new CadError("BAD_PROFILE", `sketch point [${px.toFixed(3)}, ${py.toFixed(3)}] runs off ${face}`, n.src,
+            runsOn ? "Keep the sketch on the face; it cannot pass a point where the face closes up, such as a pole."
+              : `A ${k.surfaceType(f)} face stops at its edges. To open an edge, extend the face past it, emboss, and cut the extra off.`);
+        }
+        return point(to);
+      },
+    };
+  }
+
+  /** A sketch wrapped onto a face, thickened along its normal and cut from the solid, or added to it. */
+  emboss(n: Solid, host: Evaluated, a: { profile: Profile; face: string; depth: number; x?: Vec3; at?: [number, number] }): Evaluated {
+    const k = this.k;
+    const f = this.namedFace(n, host, a.face);
+    const wrap = this.unroll(n, f, a.face, a.x);
+    const [ax, ay] = a.at ?? [0, 0];
+    const sources = this.segmentEdges(a.profile);
+    const flat = this.face(n, a.profile, sources);
+    const segs: number[] = [];
+    const edges = k.getSubShapes(k.outerWire(flat), "edge").map((e) => {
+      segs.push(this.segmentOf(e, sources));
+      const { first, last } = k.curveParameters(e);
+      const closed = k.curveIsClosed(e), count = closed ? 64 : 32;
+      const pts = Array.from({ length: closed ? count : count + 1 }, (_, i) => {
+        const q = k.curvePointAtParam(e, first + ((last - first) * i) / count);
+        return vec(wrap.map(q.x + ax, q.y + ay));
+      });
+      try {
+        return k.edgeOnSurface(f, pts, 1e-6, closed);
+      } catch {
+        // The kernel's projection can fail along a long edge on a spline face. The points are on the surface already,
+        // so a curve through them serves, and fixWireOnFace lays it on the face.
+        return k.interpolatePoints(pts, closed);
+      }
+    });
+    let patch: ShapeHandle;
+    try {
+      patch = k.makeFaceOnSurface(f, k.fixWireOnFace(k.makeWire(edges), f, 1e-6));
+    } catch (e) {
+      throw new CadError("BAD_PROFILE", `the sketch does not wrap onto ${a.face}: ${e instanceof Error ? e.message : e}`, n.src, "Keep the sketch on the face, and its outline from crossing itself.");
+    }
+    // A wire that went wrong across the seam bounds the rest of the surface instead.
+    const ratio = k.getSurfaceArea(patch) / k.getSurfaceArea(flat);
+    if (!k.isValid(patch) || !(ratio > 0.5 && ratio < 2)) {
+      throw new CadError("BAD_PROFILE", `the sketch wrapped onto ${a.face} covers ${ratio.toFixed(2)} times its own area`, n.src, "Keep the sketch on the face, or use a smaller one on a face that bends both ways.");
+    }
+    const [u, v] = wrap.origin as [number, number];
+    const along = dot(tuple(k.surfaceNormal(patch, u, v)), wrap.normal) > 0 ? 1 : -1;
+    const tool = k.thicken(patch, along * a.depth, 1e-6);
+    this.sound(n, tool, "Use a depth smaller than the face's tightest curve.");
+    // The kernel's thicken has no history: a wall lies on one segment's edge, the cap on none, the patch on all.
+    const probe = (e: ShapeHandle) => {
+      const { first, last } = k.curveParameters(e);
+      const p = k.curvePointAtParam(e, (first + last) / 2);
+      return k.makeVertex(p.x, p.y, p.z);
+    };
+    const size = Math.max(1e-3, Math.abs(a.depth)) * 1e-3;
+    const tags = new Map<number, Tag>();
+    for (const face of this.faces(tool)) {
+      const on = k.getSubShapes(face, "edge").map((e) => {
+        const p = probe(e);
+        return edges.findIndex((s) => k.distanceBetween(s, p) < size);
+      });
+      const hit = on.filter((i) => i >= 0);
+      const seg = hit.length === 0 ? undefined : hit.length === on.length ? -1 : segs[hit[0]!]!;
+      const name = seg === undefined ? (a.depth < 0 ? "floor" : "top")
+        : seg === -1 ? "base"
+        : a.profile.segments[seg]!.name ?? (a.profile.segments.length > 1 ? `side[${seg}]` : "side");
+      tags.set(this.hash(face), { name: `${n.name}.${name}`, node: n });
+    }
+    const made: Evaluated = { shape: tool, tags };
+    const solid = this.singleSolid(n, host);
+    const ev = k.booleanOp(a.depth < 0 ? BooleanOp.Cut : BooleanOp.Fuse, [solid], [tool], {
+      inputFaceHashes: this.hashes([host, made]),
+      hashUpperBound: HASH_BOUND,
+    });
+    if (a.depth < 0 && k.getVolume(solid) - k.getVolume(ev.result) < 1e-9 * k.getVolume(solid)) {
+      throw new CadError("CUT_NO_EFFECT", "emboss removed nothing", n.src, "Check that the depth is negative to cut into the face.");
+    }
+    return this.track(n, ev.result, ev, [host, made]);
   }
 
   spineWire(s: Spine | Helix) {
@@ -900,6 +1047,8 @@ class Evaluator {
         }
         return this.track(n, ev.result, ev, inputs);
       }
+      case "emboss":
+        return this.emboss(n, first, a);
       case "scale": {
         const o: Vec3 = a.origin;
         if (a.sx === a.sy && a.sy === a.sz) {
