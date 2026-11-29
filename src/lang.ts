@@ -405,10 +405,10 @@ let nextId = 1;
 let opCounts = new Map<string, number>();
 
 export type OpName =
-  | "box" | "cylinder" | "cone" | "sphere" | "knurl" | "thread" | "extrude" | "revolve" | "sweep" | "loft" | "importStep"
+  | "box" | "cylinder" | "cone" | "sphere" | "knurl" | "thread" | "extrude" | "revolve" | "railRevolve" | "sweep" | "loft" | "importStep"
   | "union" | "cut" | "intersect"
-  | "fillet" | "chamfer" | "shell"
-  | "translate" | "rotate" | "mirror";
+  | "fillet" | "chamfer" | "shell" | "offset"
+  | "translate" | "rotate" | "mirror" | "scale";
 
 /** An immutable graph node. Every method returns a new Solid. */
 export class Solid {
@@ -465,6 +465,11 @@ export class Solid {
   shell(thickness: number, openFaces: string[]): Solid {
     return new Solid("shell", { thickness, openFaces }, [this]);
   }
+  /** Grows every face outward by distance, or inward when it is negative. Edges round over as they grow. */
+  offset(distance: number): Solid {
+    if (!Number.isFinite(distance) || distance === 0) throw new Error(`offset: distance must be a non-zero number, got ${distance}`);
+    return new Solid("offset", { distance }, [this]);
+  }
   translate(x: number, y: number, z: number): Solid {
     return new Solid("translate", { x, y, z }, [this]);
   }
@@ -473,6 +478,11 @@ export class Solid {
   }
   mirror(normal: Axis | Vec3, point: Vec3 = [0, 0, 0]): Solid {
     return new Solid("mirror", { normal: toVec(normal), point }, [this]);
+  }
+  /** Scales about origin, by sx along x, sy along y and sz along z. One factor scales evenly. */
+  scale(sx: number, sy = sx, sz = sx, origin: Vec3 = [0, 0, 0]): Solid {
+    if (![sx, sy, sz].every((f) => Number.isFinite(f) && f > 0)) throw new Error(`scale: factors must be positive, got ${[sx, sy, sz]}; use mirror to flip`);
+    return new Solid("scale", { sx, sy, sz, origin }, [this]);
   }
 }
 
@@ -558,6 +568,17 @@ export function extrude(profile: Profile, height: number, on?: Plane | FaceRef):
 /** Faces: start, end when not a full turn, and per profile segment its name or side[i]. The axis is in the sketch's own axes. */
 export function revolve(profile: Profile, axis: Axis = "y", degrees = 360, on?: Plane | FaceRef): Solid {
   return new Solid("revolve", { profile, axis: toVec(axis), degrees, on }, refInputs(on));
+}
+
+/**
+ * Turns a section all the way around the plane's +z, stretched from the axis to follow the rail. The rail is a closed
+ * outline in the plane's x and y around the axis. The section is the true cut on +x: its x is the radius, 0 or more, its
+ * y the height along +z, and it must pass through the point where the rail crosses +x. Every other direction scales it
+ * from the axis by the rail's reach there over its reach on +x. Faces: per section segment its name or side[i], with ~2
+ * for each further rail segment.
+ */
+export function railRevolve(profile: Profile, rail: Profile, on?: Plane | FaceRef): Solid {
+  return new Solid("railRevolve", { profile, rail, on }, refInputs(on));
 }
 
 export type SpineSegment =

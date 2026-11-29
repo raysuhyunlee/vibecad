@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   assembly, box, check, circle, closedSpline, cone, cylinder, edges, extrude, helix, importStep, knurl, loft, mate, minClearance, motion, noCollision, offset, onFace, outerTangent, part, path,
-  plane, polygon, port, rect, revolute, revolve, roundedRect, slider, sphere, spine, sweep, thread, world,
+  plane, polygon, port, railRevolve, rect, revolute, revolve, roundedRect, slider, sphere, spine, sweep, thread, world,
 } from "../src/index.ts";
 import { build, CadError, getKernel, type KeptFeature, type PartStore } from "../src/eval.ts";
 import type { Vec3 } from "../src/lang.ts";
@@ -518,6 +518,48 @@ test("a closed spline and its offset build a smooth solid with one named wall", 
   const grown = await facesOf(extrude(offset(blob, 1), 2).named("b"));
   assert.ok(grown.volume > m.volume);
   assert.ok(grown.faces.every((f) => f.name.startsWith("b.")));
+});
+
+test("a rail revolve follows its rail, and on a circle matches a revolve", async () => {
+  const dome = path([0, 0]).line([30, 0]).named("rim").spline([[24, 12], [0, 20]], { start: [0, 1], end: [-1, 0] }).named("skin").close();
+  const round = await facesOf(railRevolve(dome, circle(30)).named("d"));
+  closeTo(round.volume, (await facesOf(revolve(dome, "y"))).volume, 0.05);
+  assert.deepEqual(round.faces.map((f) => f.id).sort(), ["d.rim", "d.skin"]);
+  const rail = closedSpline([[30, 0], [0, 25], [-28, 0], [0, -25]]);
+  const egg = await facesOf(railRevolve(dome, rail).named("d"));
+  const top = (await facesOf(extrude(rail, 1))).bbox;
+  [0, 1].forEach((i) => (closeTo(egg.bbox.min[i]!, top.min[i]!), closeTo(egg.bbox.max[i]!, top.max[i]!)));
+  closeTo(egg.bbox.max[2], 20);
+  // A ring with no axis segment, one edge around one edge.
+  const ring = await facesOf(railRevolve(circle(3, [27, 0]), circle(30)));
+  closeTo(ring.volume, Math.PI * 9 * 2 * Math.PI * 27, 1e-3);
+  // The point on the rail follows it, so a section may reach past the rail.
+  const flare = path([0, 0]).line([30, 0]).line([34, 10]).line([0, 10]).close();
+  closeTo((await facesOf(railRevolve(flare, circle(30)))).volume, (await facesOf(revolve(flare, "y"))).volume, 0.05);
+  const fail = (f: () => ReturnType<typeof box>) => build(part("P", f)());
+  await assert.rejects(fail(() => railRevolve(rect(10, 10), circle(30))), (e: CadError) => e.code === "BAD_PROFILE");
+  // A section drawn in fractions of the rail is not on it.
+  await assert.rejects(fail(() => railRevolve(path([0, 0]).line([1, 0]).line([0, 1]).close(), circle(30))), (e: CadError) => e.code === "BAD_PROFILE" && /\[30, 0\]/.test(e.hint ?? ""));
+  await assert.rejects(fail(() => railRevolve(dome, circle(5, [50, 0]))), (e: CadError) => e.code === "BAD_RAIL");
+});
+
+test("scale stretches along each axis and keeps face names", async () => {
+  const even = await facesOf(cylinder(5, 10).named("c").scale(2));
+  closeTo(even.volume, 8 * Math.PI * 250);
+  const uneven = await facesOf(box(10, 10, 10).named("b").scale(2, 1, 0.5, [5, 0, 0]));
+  closeTo(uneven.volume, 1000);
+  uneven.bbox.min.forEach((v, i) => closeTo(v, [-15, -5, 0][i]!, 1e-6));
+  assert.deepEqual(uneven.faces.map((f) => f.id).sort(), ["b.back", "b.bottom", "b.front", "b.left", "b.right", "b.top"]);
+  assert.throws(() => box(1, 1, 1).scale(-1), /positive/);
+});
+
+test("a solid offset grows or shrinks every face", async () => {
+  const grown = await facesOf(box(10, 10, 10).named("b").offset(1));
+  // Faces move out by 1, edges become quarter cylinders and corners eighth spheres.
+  closeTo(grown.volume, 1000 + 600 + 30 * Math.PI + (4 / 3) * Math.PI, 1e-3);
+  assert.ok(grown.faces.some((f) => f.id === "b.top"));
+  closeTo((await facesOf(box(10, 10, 10).named("b").offset(-1))).volume, 512);
+  assert.throws(() => box(1, 1, 1).offset(0), /non-zero/);
 });
 
 test("a spline reports bad input where it was written", () => {

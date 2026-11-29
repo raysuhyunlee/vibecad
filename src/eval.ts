@@ -194,7 +194,7 @@ export interface KeptFeature {
  * Kept features from another version are rebuilt. Bump this when a change to evaluation can change
  * any feature's solid or face names; the pinned kernel version counts on its own.
  */
-export const FEATURES_VERSION = `4/occt-wasm@${JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies["occt-wasm"]}`;
+export const FEATURES_VERSION = `5/occt-wasm@${JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies["occt-wasm"]}`;
 /** One part's feature results by key, so a changed part rebuilds only the features after the change. `put` gets every feature the build used, kept or new. */
 export interface FeatureStore {
   get(key: string): KeptFeature | undefined;
@@ -207,6 +207,8 @@ export function getKernel() {
 }
 
 // --- Graph evaluation -------------------------------------------------------
+
+type Nurbs = { degree: number; poles: Vec3[]; weights: number[]; knots: number[]; mults: number[]; periodic: boolean };
 
 class Evaluator {
   readonly k: OcctKernel;
@@ -605,6 +607,115 @@ class Evaluator {
     return this.onPlane(n, made, on);
   }
 
+  /**
+   * Exact: each face is the product of a rail segment and a section segment as NURBS curves. A point (r, h) of the
+   * section lands at rail point P as (P r / R, h), R the section's outermost radius, so the poles multiply the same way.
+   */
+  railRevolve(n: Solid, p: Profile, rail: Profile): Evaluated {
+    const k = this.k;
+    const bad = (code: string, msg: string, hint: string) => new CadError(code, msg, n.src, hint);
+    const sources = this.segmentEdges(p);
+    const section = this.face(n, p, sources);
+    const box = k.getBoundingBox(section);
+    if (box.xmin < -1e-7) throw bad("BAD_PROFILE", `the section reaches x = ${round(box.xmin)}, across the axis`, "The section's x is the radius from the axis; keep it at 0 or more.");
+    const railFace = this.face(n, rail, this.segmentEdges(rail));
+    if (k.distanceBetween(railFace, k.makeVertex(0, 0, 0)) > 1e-9 || k.distanceBetween(k.outerWire(railFace), k.makeVertex(0, 0, 0)) < 1e-6) {
+      throw bad("BAD_RAIL", "the rail does not go around the axis", "Draw the rail around the origin of its plane, where the axis is.");
+    }
+    // The section is the true cut on +x, and its point on the rail there follows the rail all the way around.
+    const crossings = k.getSubShapes(k.section(k.outerWire(railFace), k.makeLineEdge(vec([0, 0, 0]), vec([1e6, 0, 0]))), "vertex")
+      .map((v) => k.vertexPosition(v).x)
+      .filter((x, i, all) => all.findIndex((y) => Math.abs(x - y) < 1e-7) === i);
+    if (crossings.length !== 1) {
+      throw bad("BAD_RAIL", `the rail crosses +x ${crossings.length} times, not once`, "Every ray from the axis should cross the rail once.");
+    }
+    const R = crossings[0]!;
+    if (k.distanceBetween(k.outerWire(section), k.makeVertex(R, 0, 0)) > 1e-6) {
+      throw bad("BAD_PROFILE", `the section does not touch the rail at [${round(R)}, 0]`, `Draw the section at true size on +x, through [${round(R)}, 0], where the rail crosses +x at height 0.`);
+    }
+    const railCurves = k.getSubShapes(k.outerWire(railFace), "edge").map((e) => this.nurbsOf(e));
+    const made: Array<{ f: ShapeHandle; seg: number }> = [];
+    const edges = k.getSubShapes(k.outerWire(section), "edge");
+    let curves = edges.map((e) => ({ e, c: this.nurbsOf(e) }));
+    // One face closed both ways cannot be sewn into a solid, so a one-edge section around a one-edge rail is halved.
+    if (edges.length === 1 && railCurves.length === 1) {
+      const e = edges[0]!, { first, last } = k.curveParameters(e), mid = (first + last) / 2;
+      curves = k.curveType(e) === "circle"
+        ? [[first, mid], [mid, last]].map(([a, b]) => ({ e, c: this.nurbsOf(e, a, b) }))
+        : k.curveSplit(e, mid).map((h) => ({ e: h, c: this.nurbsOf(h) }));
+    }
+    for (const { e, c } of curves) {
+      // A segment on the axis turns into nothing.
+      if (c.poles.every((q) => Math.abs(q[0]) < 1e-9)) continue;
+      const seg = this.segmentOf(e, sources);
+      // A flat segment makes a plane, the rail scaled to each end: a NURBS disk would pinch to a point on the axis,
+      // which slows booleans and breaks offsets.
+      if (c.poles.every((q) => Math.abs(q[1] - c.poles[0]![1]) < 1e-9)) {
+        const rs = c.poles.map((q) => q[0]), at = c.poles[0]![1];
+        const ring = (r: number) => k.translate(k.scale(k.outerWire(railFace), vec([0, 0, 0]), r / R), 0, 0, at);
+        const [inner, outer] = [Math.min(...rs), Math.max(...rs)];
+        const disk = k.makeFace(ring(outer));
+        made.push({ seg, f: inner < 1e-9 ? disk : k.addHolesInFace(disk, [k.reverseShape(ring(inner))]) });
+        continue;
+      }
+      for (const r of railCurves) {
+        made.push({ seg, f: k.nurbsSurface({
+          degreeU: r.degree, degreeV: c.degree,
+          poles: r.poles.map((P) => c.poles.map((Q) => vec([(P[0] * Q[0]) / R, (P[1] * Q[0]) / R, Q[1]]))),
+          weights: r.weights.map((a) => c.weights.map((b) => a * b)),
+          knotsU: r.knots, knotsV: c.knots, multiplicitiesU: r.mults, multiplicitiesV: c.mults,
+          periodicU: r.periodic, periodicV: c.periodic,
+        }) });
+      }
+    }
+    const sewn = k.sewAndSolidify(made.map((m) => m.f), 1e-6);
+    // Sewing keeps the faces' own sides, which can leave the solid inside out. Booleans misread a reversed solid,
+    // so the solid is made again from its reversed shell.
+    const shape = k.getVolume(sewn) < 0 ? k.makeSolid(k.reverseShape(k.getSubShapes(sewn, "shell")[0]!)) : sewn;
+    this.sound(n, shape, "Check that the rail goes around the axis once, and that every ray from the axis crosses it once.");
+    const tags = new Map<number, Tag>();
+    for (const f of this.faces(shape)) {
+      const probe = k.makeVertex(...tuple(k.getSurfaceCenterOfMass(f)));
+      const { seg } = made.reduce((a, b) => (k.distanceBetween(b.f, probe) < k.distanceBetween(a.f, probe) ? b : a));
+      const name = p.segments[seg]!.name ?? (p.segments.length > 1 ? `side[${seg}]` : "side");
+      tags.set(this.hash(f), { name: `${n.name}.${name}`, node: n });
+    }
+    return { shape, tags };
+  }
+
+  /** An edge's curve as NURBS poles, weights and knots, over the edge's own range. */
+  nurbsOf(e: ShapeHandle, from?: number, to?: number): Nurbs {
+    const k = this.k, d = k.curveData(e), first = from ?? d.first, last = to ?? d.last;
+    const at = (u: number) => tuple(k.curvePointAtParam(e, u));
+    if (d.kind === "line") return { degree: 1, poles: [at(first), at(last)], weights: [1, 1], knots: [0, 1], mults: [2, 2], periodic: false };
+    if (d.kind === "circle") {
+      // Rational quadratic arcs of a quarter turn or less.
+      const c = tuple(d.center), x = tuple(d.xDirection), y = cross(tuple(d.axis), x);
+      const on = (t: number, r: number) => add(c, add(scale(x, r * Math.cos(t)), scale(y, r * Math.sin(t))));
+      const count = Math.max(1, Math.ceil((last - first) / (Math.PI / 2) - 1e-9)), step = (last - first) / count, w = Math.cos(step / 2);
+      const out: Nurbs = { degree: 2, poles: [], weights: [], knots: [], mults: [], periodic: false };
+      for (let i = 0; i < count; i++) {
+        const t = first + i * step;
+        out.poles.push(on(t, d.radius), on(t + step / 2, d.radius / w));
+        out.weights.push(1, w);
+        out.knots.push(i);
+        out.mults.push(i === 0 ? 3 : 2);
+      }
+      out.poles.push(on(last, d.radius));
+      out.weights.push(1);
+      out.knots.push(count);
+      out.mults.push(3);
+      return out;
+    }
+    const b = "bspline" in d ? d.bspline : undefined;
+    // A spline used whole is exact; anything else, such as part of a curve, is fitted through samples.
+    const whole = b && Math.abs(b.knots[0]! - first) < 1e-9 && Math.abs(b.knots.at(-1)! - last) < 1e-9;
+    const data = whole ? b : k.getNurbsCurveData(k.approximatePoints(Array.from({ length: 65 }, (_, i) => vec(at(first + ((last - first) * i) / 64))), 1e-6));
+    const poles: Vec3[] = [];
+    for (let i = 0; i < data.poles.length; i += 3) poles.push([data.poles[i]!, data.poles[i + 1]!, data.poles[i + 2]!]);
+    return { degree: data.degree, poles, weights: data.weights.length ? data.weights : poles.map(() => 1), knots: data.knots, mults: data.multiplicities, periodic: data.periodic };
+  }
+
   loft(n: Solid, sections: Array<{ profile: Profile; on: Plane | FaceRef }>, ruled: boolean) {
     const k = this.k;
     const placed = sections.map(({ profile, on }) => {
@@ -688,6 +799,8 @@ class Evaluator {
       case "revolve":
         return this.onPlane(n, this.swept(n, a.profile, ["start", "end"], (f) =>
           k.revolveWithHistory(f, { point: vec([0, 0, 0]), direction: vec(a.axis) }, a.degrees * DEG, [], HASH_BOUND)), this.sketchPlane(n, a.on));
+      case "railRevolve":
+        return this.onPlane(n, this.railRevolve(n, a.profile, a.rail), this.sketchPlane(n, a.on));
       case "sweep":
         return this.sweep(n, a.profile, a.spine, a.x);
       case "loft":
@@ -767,6 +880,30 @@ class Evaluator {
         const open = this.selectFaces(n, solid, first, a.openFaces);
         const ev = k.shellWithHistory(solid, open, a.thickness, 1e-3, this.hashes(inputs), HASH_BOUND);
         return this.track(n, ev.result, ev, inputs);
+      }
+      case "offset": {
+        const solid = this.singleSolid(n, first);
+        const ev = k.offsetWithHistory(solid, a.distance, 1e-3, this.hashes(inputs), HASH_BOUND, JoinType.Arc);
+        if (!k.isValid(ev.result) || k.getSubShapes(ev.result, "solid").length !== 1) {
+          throw new CadError("BAD_SHAPE", `offset "${n.name}" by ${a.distance} did not make one valid solid`, n.src,
+            "An inward offset larger than the thinnest wall or the tightest curve uses the solid up. Use a smaller distance.");
+        }
+        return this.track(n, ev.result, ev, inputs);
+      }
+      case "scale": {
+        const o: Vec3 = a.origin;
+        if (a.sx === a.sy && a.sy === a.sz) {
+          const ev = k.scaleWithHistory(first.shape, vec(o), a.sx, this.hashes(inputs), HASH_BOUND);
+          return this.track(n, ev.result, ev, inputs);
+        }
+        // An uneven scale has no history, but it keeps the faces in order, one for one.
+        const [sx, sy, sz] = [a.sx, a.sy, a.sz];
+        const shape = k.generalTransform(first.shape, [sx, 0, 0, o[0] * (1 - sx), 0, sy, 0, o[1] * (1 - sy), 0, 0, sz, o[2] * (1 - sz)]);
+        const before = this.faces(first.shape), after = this.faces(shape);
+        if (before.length !== after.length) throw new Error(`the scaled solid has ${after.length} faces, not ${before.length}`);
+        const tags = new Map<number, Tag>();
+        after.forEach((f, i) => tags.set(this.hash(f), first.tags.get(this.hash(before[i]!)) ?? { name: n.name, node: n }));
+        return { shape, tags };
       }
       case "translate": {
         const ev = k.translateWithHistory(first.shape, a.x, a.y, a.z, this.hashes(inputs), HASH_BOUND);

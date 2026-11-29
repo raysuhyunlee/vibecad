@@ -63,3 +63,11 @@ assembly/
    ```
 
    An assembly reuses each part's kept build, so later builds only redo what changed.
+
+## When the kernel fails
+
+- `CUT_NO_EFFECT`, `EMPTY_RESULT`, `BAD_SHAPE`, a cut that leaves the volume unchanged, or a build over the time limit means bad or costly geometry, not a wrong operation order.
+- Do not work around it: no heights computed by hand in place of a cut, no reordered operations, no approximate surfaces, no longer time limit.
+- Reproduce it small: the failing feature alone against a box or a cylinder. Change one input at a time until it passes; that input is the cause.
+- Suspect freeform geometry first: a spline section or rail that bends sharply, or one drawn in other units than the model.
+- If you cannot find the cause, stop and report the smallest case that fails.

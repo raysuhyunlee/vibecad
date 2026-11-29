@@ -1243,7 +1243,7 @@ function setPreview(id) {
 // A move turns or slides its input; anything else wipes from its input to its result along the
 // way it grows, with a boolean's tools faint until the wipe passes. It ends on the whole model.
 const STEP_S = 0.7;
-const MODIFIES = new Set(["union", "cut", "intersect", "fillet", "chamfer", "shell", "translate", "rotate", "mirror"]);
+const MODIFIES = new Set(["union", "cut", "intersect", "fillet", "chamfer", "shell", "offset", "translate", "rotate", "mirror", "scale"]);
 const BOOLEANS = new Set(["union", "cut", "intersect"]);
 let playback = null; // { path, key, steps, i, start, holder, geometries }
 renderer.localClippingEnabled = true;

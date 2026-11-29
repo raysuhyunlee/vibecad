@@ -32,7 +32,7 @@
 
 ## language
 
-- primitives: `box cylinder cone sphere knurl thread extrude revolve sweep loft`
+- primitives: `box cylinder cone sphere knurl thread extrude revolve railRevolve sweep loft`
 - placement: `box` is centered on XY with its base at z=0, not centered on z; `cylinder` and `cone` stand on z=0 about +z; `sphere` is centered on the origin
 - cost: each boolean is a full kernel operation, so hundreds of cuts one by one can take minutes or run out of memory; combine tool bodies into one first, or build a pattern another way
 - `knurl(radius, height, { pitch, depth, pattern, angle })` is a knurled cylinder placed like `cylinder`, with `radius` over the crests and faces `side top bottom`; `pattern` is `diamond` (grooves at +-`angle` from the axis, default 30), `pyramid` (grooves along and around the axis) or `straight`
@@ -67,10 +67,16 @@
 - `loft([{ profile, on }, ...], { ruled })` blends two or more sections, each on a plane or a face; `ruled` makes straight walls between them
 - loft walls are named from the first section's segments, and a section with fewer or more segments can split them with `~2`
 - a sweep or loft that is not one valid solid is `BAD_SHAPE`
+- `railRevolve(profile, rail, on)` turns a section a full turn about the plane's +z, following the rail; the rail is a closed outline in the plane's x and y around the axis, at height 0
+- the section is the true cut on +x, x the radius and y the height, and must pass through the point where the rail crosses +x; that point traces the rail, and each other direction scales the section from the axis by the rail's reach there over its reach on +x
+- a rail revolve is exact: each face is the product of a rail segment and a section segment as NURBS; walls take their section segment's name, with `~2` for each further rail segment, and a segment on the axis makes no face, and a flat segment makes a plane
+- a section across the axis or off the rail is `BAD_PROFILE`; a rail that does not go around the axis, or crosses +x more than once, is `BAD_RAIL`, and one that another ray from the axis crosses twice can make `BAD_SHAPE`
 - `round(r)` rounds the corner at the current point, against lines or arcs; to round the start, end on it with an explicit `line(start)`
 - bad geometry stops at the call: an arc end off its circle, a round that does not fit or has no corner
 - `outerTangent(c1, r1, c2, r2, side)` gives the touch points of a line tangent to two circles
-- features: `union cut intersect fillet chamfer shell translate rotate mirror`
+- features: `union cut intersect fillet chamfer shell offset translate rotate mirror scale`
+- `solid.offset(distance)` moves every face out, or in when negative, rounding edges as they grow; faces keep their names, and new round faces take the feature's; one that does not leave one valid solid is `BAD_SHAPE`
+- `solid.scale(sx, sy, sz, origin)` scales about origin, one factor scaling evenly; factors are positive, so flip with `mirror`; an uneven scale turns analytic faces into splines, but faces keep their names
 - structure: `part assembly port mate revolute slider named place`; `part` and `assembly` define factories, and each call makes one instance
 - a part's build returns a solid, `{ solid }`, or `{ bodies: { name: solid } }`; one solid is the body `body`; giving both or no bodies is an error, and a body that is not exactly one solid, and not split by its STEP instances, is `NOT_ONE_SOLID`
 - a part's faces keep their feature names across bodies, so face ids do not name the body; `model.json` lists each part's `bodies` as `{ name, steps }`, the ids of the steps first reached from that body in build order, the body last
@@ -322,3 +328,4 @@
 - 2026-11-23: play an assembly's sequence, derived from its links, from the viewer
 - 2026-11-24: a part is made of named bodies; the model tree moves into the view, lists every feature with an icon of its kind, and plays a part's features in order
 - 2026-11-24: a STEP import of several solids gives a body per STEP instance
+- 2026-11-29: add `railRevolve`, solid `offset` and `scale`
