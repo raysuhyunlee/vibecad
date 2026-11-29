@@ -1,0 +1,97 @@
+import type { Vec3 } from "./lang.ts";
+
+/**
+ * A cubic B-spline through points with given end tangents, built as OCCT's GeomAPI_Interpolate builds it:
+ * chord-length parameters, the points as knots, and each tangent scaled to the derivative of a parabola
+ * through the three points at its own end.
+ *
+ * OCCT's ScaleTangents scales the end tangent from the first three points instead (its index never advances
+ * when only the ends have tangents), so the end tangent comes out too long and the curve bulges and kinks there.
+ */
+export function interpolateWithTangents(points: Vec3[], start: Vec3, end: Vec3) {
+  const n = points.length - 1;
+  const u = [0];
+  for (let i = 1; i <= n; i++) u.push(u[i - 1]! + dist(points[i - 1]!, points[i]!));
+
+  // Derivative at u[at] of the Lagrange polynomial through points from..from+deg.
+  const lagrange = (from: number, deg: number, at: number): Vec3 => {
+    const out: Vec3 = [0, 0, 0];
+    for (let j = from; j <= from + deg; j++) {
+      let w = 0;
+      for (let m = from; m <= from + deg; m++) {
+        if (m === j) continue;
+        let term = 1 / (u[j]! - u[m]!);
+        for (let l = from; l <= from + deg; l++) if (l !== j && l !== m) term *= (u[at]! - u[l]!) / (u[j]! - u[l]!);
+        w += term;
+      }
+      for (let c = 0; c < 3; c++) out[c]! += w * points[j]![c]!;
+    }
+    return out;
+  };
+  const deg = n === 1 ? 1 : 2;
+  const l1 = (v: Vec3) => Math.abs(v[0]) + Math.abs(v[1]) + Math.abs(v[2]);
+  const scaled = (t: Vec3, d: Vec3): Vec3 => t.map((c) => (c * l1(d)) / l1(t)) as Vec3;
+  const d0 = scaled(start, lagrange(0, deg, 0)), d1 = scaled(end, lagrange(n - deg, deg, n));
+
+  // Clamped cubic: knots at the parameters, n + 3 poles.
+  const flat = [u[0]!, u[0]!, u[0]!, ...u, u[n]!, u[n]!, u[n]!];
+  const count = n + 3;
+  const basis = (t: number) => {
+    let span = 3;
+    while (span < count - 1 && t >= flat[span + 1]!) span++;
+    const N = [1], left = [0], right = [0];
+    for (let j = 1; j <= 3; j++) {
+      left[j] = t - flat[span + 1 - j]!;
+      right[j] = flat[span + j]! - t;
+      let saved = 0;
+      for (let r = 0; r < j; r++) {
+        const tmp = N[r]! / (right[r + 1]! + left[j - r]!);
+        N[r] = saved + right[r + 1]! * tmp;
+        saved = left[j - r]! * tmp;
+      }
+      N[j] = saved;
+    }
+    const row = new Array<number>(count).fill(0);
+    for (let j = 0; j <= 3; j++) row[span - 3 + j] = N[j]!;
+    return row;
+  };
+
+  // Rows: the start point, its tangent, the inner points, the end tangent, the end point.
+  const A: number[][] = [], B: Vec3[] = [];
+  const unit = (i: number) => new Array<number>(count).fill(0).map((_, j) => (j === i ? 1 : 0));
+  A.push(unit(0)); B.push(points[0]!);
+  const a = 3 / (u[1]! - u[0]!);
+  A.push(unit(1).map((v, j) => (j === 0 ? -a : v * a))); B.push(d0);
+  for (let i = 1; i < n; i++) { A.push(basis(u[i]!)); B.push(points[i]!); }
+  const b = 3 / (u[n]! - u[n - 1]!);
+  A.push(unit(count - 1).map((v, j) => (j === count - 2 ? -b : v * b))); B.push(d1);
+  A.push(unit(count - 1)); B.push(points[n]!);
+
+  return { poles: solve(A, B), knots: u, mults: u.map((_, i) => (i === 0 || i === n ? 4 : 1)) };
+}
+
+function dist(a: Vec3, b: Vec3) {
+  return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+}
+
+/** Gaussian elimination with partial pivoting, three right-hand sides at once. */
+function solve(A: number[][], B: Vec3[]): Vec3[] {
+  const n = A.length, M = A.map((r) => [...r]), R = B.map((v) => [...v] as Vec3);
+  for (let c = 0; c < n; c++) {
+    let p = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(M[r]![c]!) > Math.abs(M[p]![c]!)) p = r;
+    [M[c], M[p]] = [M[p]!, M[c]!];
+    [R[c], R[p]] = [R[p]!, R[c]!];
+    for (let r = c + 1; r < n; r++) {
+      const f = M[r]![c]! / M[c]![c]!;
+      if (f === 0) continue;
+      for (let j = c; j < n; j++) M[r]![j]! -= f * M[c]![j]!;
+      for (let j = 0; j < 3; j++) R[r]![j]! -= f * R[c]![j]!;
+    }
+  }
+  for (let c = n - 1; c >= 0; c--) {
+    for (let j = c + 1; j < n; j++) for (let d = 0; d < 3; d++) R[c]![d]! -= M[c]![j]! * R[j]![d]!;
+    for (let d = 0; d < 3; d++) R[c]![d]! /= M[c]![c]!;
+  }
+  return R;
+}

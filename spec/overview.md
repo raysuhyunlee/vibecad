@@ -48,6 +48,7 @@
 - profiles: `polygon rect circle roundedRect path closedSpline offset`
 - `path(start)` builds a closed outline: `line(to) arc(center, to, ccw) forward(length) tangentArc(to) spline(through, { start, end }) tangentSpline(through, end) round(r) named(name) close()`
 - a spline passes through its points as one curve; an end with no given tangent takes the direction of a parabola through the nearest three points, and a spline to one point needs both tangents
+- a spline is a cubic with chord-length knots, as OCCT builds it, but vibe-cad scales each end tangent from the points at that end; OCCT scales the end tangent from the first points, which bulges the end
 - `round` cannot touch a spline; put a line or arc between them
 - `closedSpline(points)` is a smooth closed outline with no seam, and one wall, `side`
 - `offset(profile, distance)` moves an outline outward, or inward when negative, whichever way it was drawn; corners stay sharp, and offsets chain
@@ -113,8 +114,9 @@
 - where the section keeps its shape along the edge, it is exact; where it changes, or a face curves across the edge, as on a cone or sphere, the rolling ball is solved against both surfaces at stations along the edge and the sections are lofted
 - a kernel fillet that grows a solid whose edges are all convex, or shrinks one whose edges are all concave, counts as broken
 - each edge is built alone: only selected edges are filleted, with no carrying on along tangent edges, and a fillet stops flat at the end of its edge
+- where two selected edges meet at a corner, both fillets run straight on past it and meet on the plane halfway between the edges, a miter, as the kernel builds it; along a curved edge the straight run strays slightly from the true fillet
 - in a corner wider than square, each half of the section is clipped to its own face only, so where a face ends, the other face's half stops at the end of the edge rather than flush with it
-- a refused fillet stays an error when the radius fits nowhere along the edge, or when two selected edges meet at a corner, since edges built alone leave the corner unblended
+- a refused fillet stays an error when the radius fits nowhere along the edge, when three or more selected edges meet at one corner, which needs a blended patch, or when a convex and a concave selected edge meet
 
 ## cli
 
@@ -329,3 +331,5 @@
 - 2026-11-24: a part is made of named bodies; the model tree moves into the view, lists every feature with an icon of its kind, and plays a part's features in order
 - 2026-11-24: a STEP import of several solids gives a body per STEP instance
 - 2026-11-29: add `railRevolve`, solid `offset` and `scale`
+- 2026-11-29: build splines with given tangents without OCCT's end-tangent scaling bug
+- 2026-11-29: miter refused fillets where two selected edges meet at a corner

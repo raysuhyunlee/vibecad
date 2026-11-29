@@ -2,6 +2,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { BooleanOp, JoinType, OcctKernel, SweepMode, TransitionMode, type EvolutionData, type LabelTag, type ShapeHandle } from "occt-wasm";
+import { interpolateWithTangents } from "./spline.ts";
 import {
   BODY, EdgeSel, Instance, isWorld, originOf, Solid, world,
   EASES, type CheckDef, type Ease, type FaceRef, type Helix, type JointDef, type KnurlPattern, type MateDef, type MotionDef, type Plane, type PortDef, type PortRef, type Profile, type Query, type Spine, type Src, type Vec3,
@@ -185,6 +186,14 @@ interface Evaluated {
   tags: Map<number, Tag>;
 }
 
+/** Shapes to add to a concave corner or remove from a convex one. */
+interface FilletTool {
+  shapes: ShapeHandle[];
+  concave: boolean;
+  /** The fillet's section at the edge's start and end, empty where it cannot be made flat. */
+  ends: [ShapeHandle[], ShapeHandle[]];
+}
+
 /** A feature's result kept between runs: its solid as BRep, and each face's name and the key of the feature that made it, in face order. */
 export interface KeptFeature {
   brep: Uint8Array;
@@ -194,7 +203,7 @@ export interface KeptFeature {
  * Kept features from another version are rebuilt. Bump this when a change to evaluation can change
  * any feature's solid or face names; the pinned kernel version counts on its own.
  */
-export const FEATURES_VERSION = `5/occt-wasm@${JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies["occt-wasm"]}`;
+export const FEATURES_VERSION = `6/occt-wasm@${JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies["occt-wasm"]}`;
 /** One part's feature results by key, so a changed part rebuilds only the features after the change. `put` gets every feature the build used, kept or new. */
 export interface FeatureStore {
   get(key: string): KeptFeature | undefined;
@@ -863,13 +872,14 @@ class Evaluator {
             throw new Error("the kernel's fillet changes the volume the wrong way");
           }
         } catch (e) {
-          // Edges built alone leave a gap where they meet at a corner, so a corner stays the kernel's error.
-          if (this.meetAtCorner(es)) {
-            const msg = e instanceof Error ? e.message : String(e);
-            throw new Error(`${msg}; the selected edges meet at a corner, which vibecad cannot build directly`);
-          }
           // OCCT cannot run a fillet out over a curved end. See runoutFillet.
-          const made = this.runoutFillet(n, solid, es, a.radius, inputs);
+          let made: Evaluated | undefined;
+          try {
+            made = this.runoutFillet(n, solid, es, a.radius, inputs);
+          } catch (why) {
+            const msg = e instanceof Error ? e.message : String(e);
+            throw new Error(`${msg}; ${why instanceof Error ? why.message : String(why)}`);
+          }
           if (!made) throw e;
           return made;
         }
@@ -922,31 +932,53 @@ class Evaluator {
     }
   }
 
-  /** Whether two of the edges share an end where they are not tangent. */
-  meetAtCorner(es: ShapeHandle[]) {
-    const k = this.k;
-    const ends = es.map((e) => {
-      const { first, last } = k.curveParameters(e);
-      return [first, last].map((u) => ({ p: tuple(k.curvePointAtParam(e, u)), t: norm(tuple(k.curveTangent(e, u))) }));
-    });
-    return ends.some((a, i) => ends.slice(i + 1).some((b) => a.some((x) => b.some((y) => {
-      const d = sub(x.p, y.p);
-      return dot(d, d) < 1e-8 && Math.abs(dot(x.t, y.t)) < 1 - 1e-6;
-    }))));
-  }
-
   /**
    * Builds the fillets the kernel refuses directly: material added to concave corners, and removed from convex ones.
    * Each tool spans its edge and is clipped to the outlines of both faces, so it ends where they do.
-   * Returns undefined when an edge cannot be done exactly, so the caller reports the kernel's error.
+   * Returns undefined when an edge cannot be done exactly, so the caller reports the kernel's error,
+   * and throws why when a corner cannot be built.
    */
   runoutFillet(n: Solid, solid: ShapeHandle, es: ShapeHandle[], r: number, inputs: Evaluated[]): Evaluated | undefined {
     const k = this.k;
-    const tools = { fill: [] as ShapeHandle[], remove: [] as ShapeHandle[] };
+    const built = [];
     for (const edge of es) {
       const tool = this.runoutTool(solid, edge, r);
       if (!tool) return undefined;
-      tools[tool.concave ? "fill" : "remove"].push(...tool.shapes);
+      built.push(tool);
+    }
+    const tools = { fill: [] as ShapeHandle[], remove: [] as ShapeHandle[] };
+    built.forEach((t) => tools[t.concave ? "fill" : "remove"].push(...t.shapes));
+    // Each fillet stops flat where its faces end, which leaves a gap where two selected edges meet at a corner
+    // unless the corner's own edge is of their kind, as on top of a box. So at each corner both fillets run on past
+    // it and meet on the plane halfway between the edges, as a miter.
+    for (const [[i, a], [j, b]] of this.corners(es)) {
+      const [ti, tj] = [built[i]!, built[j]!];
+      if (ti.concave !== tj.concave) throw new Error("a convex and a concave selected edge meet at a corner, which vibecad cannot build directly");
+      const [si, sj] = [ti.ends[a]!, tj.ends[b]!];
+      if (si.length === 0 || sj.length === 0) return undefined;
+      const [ei, ej] = [this.edgeEnds(es[i]!)[a]!, this.edgeEnds(es[j]!)[b]!];
+      const sin = Math.sqrt(Math.max(0, 1 - dot(ei.out, ej.out) ** 2));
+      if (sin < 0.05) return undefined;
+      // Far enough past the corner to cross the whole of the other fillet.
+      const w = Math.max(...[...si, ...sj].map((s) => {
+        const box = k.getBoundingBox(s);
+        return Math.hypot(box.xmax - box.xmin, box.ymax - box.ymin, box.zmax - box.zmin);
+      }));
+      const ahead = (2 * w) / sin;
+      // The side of the miter plane that holds an edge, from its corner out to past either fillet.
+      const side = (own: Vec3, other: Vec3) => {
+        const m = norm(sub(other, own)), u = norm(cross(m, own)), v = cross(m, u);
+        const at = (x: number, y: number) => add(ei.p, add(scale(u, x * 2 * ahead), scale(v, y * 2 * ahead)));
+        const [p0, p1, p2, p3] = [at(-1, -1), at(1, -1), at(1, 1), at(-1, 1)];
+        const square = k.makeFace(k.makeWire([[p0, p1], [p1, p2], [p2, p3], [p3, p0]].map(([x, y]) => k.makeLineEdge(vec(x!), vec(y!)))));
+        return k.extrude(square, ...scale(m, 2 * ahead));
+      };
+      for (const [ss, e, half] of [[si, ei, side(ei.out, ej.out)], [sj, ej, side(ej.out, ei.out)]] as const) {
+        for (const s of ss) {
+          const piece = k.common(k.extrude(s, ...scale(e.out, ahead)), half);
+          if (k.getVolume(piece) > 0) tools[ti.concave ? "fill" : "remove"].push(piece);
+        }
+      }
     }
     let result: Evaluated = { shape: solid, tags: new Map(inputs.flatMap((i) => [...i.tags])) };
     for (const [op, list] of [[BooleanOp.Fuse, tools.fill], [BooleanOp.Cut, tools.remove]] as const) {
@@ -955,6 +987,29 @@ class Evaluator {
       result = this.track(n, ev.result, ev, [result]);
     }
     return k.isValid(result.shape) && k.getSubShapes(result.shape, "solid").length === 1 ? result : undefined;
+  }
+
+  /** The ends of an edge, 0 at its start and 1 at its end, each with the direction leading out of the edge. */
+  edgeEnds(edge: ShapeHandle) {
+    const k = this.k;
+    const { first, last } = k.curveParameters(edge);
+    return [first, last].map((u, j) => ({ p: tuple(k.curvePointAtParam(edge, u)), out: scale(norm(tuple(k.curveTangent(edge, u))), j ? 1 : -1) }));
+  }
+
+  /** Each pair of edge ends that meet where the edges are not tangent, as [edge, end] pairs. Three at one point throws. */
+  corners(es: ShapeHandle[]) {
+    const ends = es.map((e) => this.edgeEnds(e));
+    const out: Array<[[number, number], [number, number]]> = [];
+    ends.forEach((xs, i) => xs.forEach((x, a) => {
+      const meet: Array<[number, number]> = [];
+      ends.forEach((ys, j) => ys.forEach((y, b) => {
+        const d = sub(x.p, y.p);
+        if (j !== i && dot(d, d) < 1e-8 && dot(x.out, y.out) > -1 + 1e-6) meet.push([j, b]);
+      }));
+      if (meet.length > 1) throw new Error("three or more selected edges meet at one corner, which vibecad cannot build directly");
+      if (meet.length === 1 && i < meet[0]![0]) out.push([[i, a], meet[0]!]);
+    }));
+    return out;
   }
 
   /**
@@ -984,7 +1039,7 @@ class Evaluator {
     return { sides, station, inward, concave };
   }
 
-  runoutTool(solid: ShapeHandle, edge: ShapeHandle, r: number): { shapes: ShapeHandle[]; concave: boolean } | undefined {
+  runoutTool(solid: ShapeHandle, edge: ShapeHandle, r: number): FilletTool | undefined {
     const k = this.k;
     const eps = 1e-3, onFace = 1e-5;
     const point = (p: Vec3) => k.makeVertex(p[0], p[1], p[2]);
@@ -1014,15 +1069,18 @@ class Evaluator {
     // In a concave corner the space between the faces is empty; in a convex one it is the solid.
     const concave = !k.containsPoint(solid, vec(add(fits.p, scale(bisector, eps))));
 
+    const sectionAt = (s: ReturnType<typeof station>) => {
+      const [a, b] = [inward(s, 0), inward(s, 1)] as [Vec3, Vec3];
+      const onA = add(s.p, scale(a, reach)), onB = add(s.p, scale(b, reach));
+      const arcMid = add(s.p, scale(norm(add(a, b)), r / Math.sin(between / 2) - r));
+      return k.makeFace(k.makeWire([
+        k.makeLineEdge(vec(s.p), vec(onA)),
+        k.makeArcEdge(vec(onA), vec(arcMid), vec(onB)),
+        k.makeLineEdge(vec(onB), vec(s.p)),
+      ]));
+    };
     const start = station(0);
-    const [a, b] = [inward(start, 0), inward(start, 1)] as [Vec3, Vec3];
-    const onA = add(start.p, scale(a, reach)), onB = add(start.p, scale(b, reach));
-    const arcMid = add(start.p, scale(norm(add(a, b)), r / Math.sin(between / 2) - r));
-    const section = k.makeFace(k.makeWire([
-      k.makeLineEdge(vec(start.p), vec(onA)),
-      k.makeArcEdge(vec(onA), vec(arcMid), vec(onB)),
-      k.makeLineEdge(vec(onB), vec(start.p)),
-    ]));
+    const section = sectionAt(start);
     let shape = k.curveType(edge) === "line"
       ? k.extrude(section, ...scale(start.dir, k.curveLength(edge)))
       : k.pipe(section, k.makeWire([edge]));
@@ -1033,7 +1091,7 @@ class Evaluator {
       const footprint = k.surfaceType(f) === "plane" ? k.extrude(f, ...scale(normal, size)) : k.thicken(f, size, 1e-3);
       shape = k.common(shape, footprint);
     });
-    return this.faces(shape).length === 0 ? undefined : { shapes: [shape], concave };
+    return this.faces(shape).length === 0 ? undefined : { shapes: [shape], concave, ends: [[section], [sectionAt(station(1))]] };
   }
 
   /**
@@ -1041,7 +1099,7 @@ class Evaluator {
    * The rolling ball is solved against both surfaces at stations along the edge, and its sections are lofted.
    * Each section reaches past both faces, so clipping to them gives the faces' true shape.
    */
-  loftedTool(at: NonNullable<ReturnType<Evaluator["corner"]>>, r: number): { shapes: ShapeHandle[]; concave: boolean } | undefined {
+  loftedTool(at: NonNullable<ReturnType<Evaluator["corner"]>>, r: number): FilletTool | undefined {
     const k = this.k;
     const STATIONS = 24; // sections along the edge; enough that the loft between them stays within tolerance
     const onFace = 1e-5;
@@ -1101,22 +1159,30 @@ class Evaluator {
     const past = (c: Vec3, x: Vec3) => add(x, scale(norm(sub(x, c)), r));
     const arc = (c: Vec3, a: Vec3, b: Vec3) => k.makeArcEdge(vec(a), vec(add(c, scale(norm(add(sub(a, c), sub(b, c))), r))), vec(b));
     const clip = (piece: ShapeHandle, by: ShapeHandle[]) => by.reduce((s, f) => k.common(s, f), piece);
-    let shapes: ShapeHandle[];
+    let pieces: Array<{ wires: ShapeHandle[]; by: ShapeHandle[] }>;
     if (wide.every((w) => !w)) {
-      shapes = [clip(lofted(solved.map(({ s, c, qa, qb }) => k.makeWire([
+      pieces = [{ wires: solved.map(({ s, c, qa, qb }) => k.makeWire([
         arc(c, qa, qb), line(qb, past(c, qb)), line(past(c, qb), past(c, s.p)), line(past(c, s.p), past(c, qa)), line(past(c, qa), qa),
-      ]))), footprints)];
+      ])), by: footprints }];
     } else {
       // A footprint's wall at the edge runs along its face's normal, so in a corner wider than square it cuts into
       // the fillet. There the section is split on the line from the edge to the ball's center, and each half,
       // within a right angle of its own face, is clipped to that face alone.
-      shapes = sides.map((_, i) => clip(lofted(solved.map(({ s, c, qa, qb }) => {
+      pieces = sides.map((_, i) => ({ wires: solved.map(({ s, c, qa, qb }) => {
         const q = i === 0 ? qa : qb, split = add(c, scale(norm(sub(s.p, c)), r));
         return k.makeWire([arc(c, q, split), line(split, past(c, s.p)), line(past(c, s.p), past(c, q)), line(past(c, q), q)]);
-      })), [footprints[i]!]));
+      }), by: [footprints[i]!] }));
     }
-    shapes = shapes.filter((s) => this.faces(s).length > 0);
-    return shapes.length === 0 ? undefined : { shapes, concave };
+    const shapes = pieces.map(({ wires, by }) => clip(lofted(wires), by)).filter((s) => this.faces(s).length > 0);
+    // A section's contacts are projected onto curved faces, so it can be slightly off flat; then its end cannot run on.
+    const endAt = (j: number) => {
+      try {
+        return pieces.map(({ wires }) => k.makeFace(wires[j]!));
+      } catch {
+        return [];
+      }
+    };
+    return shapes.length === 0 ? undefined : { shapes, concave, ends: [endAt(0), endAt(STATIONS)] };
   }
 
   /** One edge per profile segment, in order. */
@@ -1126,7 +1192,11 @@ class Evaluator {
     return p.segments.map((s) => {
       if (s.t === "line") return k.makeLineEdge(on(s.a), on(s.b));
       if (s.t === "circle") return k.makeCircleEdge(on(s.c), vec([0, 0, 1]), s.r);
-      if (s.t === "spline") return k.interpolatePointsWithTangents(s.through.map(on), on(s.start), on(s.end));
+      if (s.t === "spline") {
+        // Not k.interpolatePointsWithTangents: OCCT scales its end tangent wrongly. See spline.ts.
+        const c = interpolateWithTangents(s.through.map((q) => [q[0]!, q[1]!, 0] as Vec3), [s.start[0]!, s.start[1]!, 0], [s.end[0]!, s.end[1]!, 0]);
+        return k.makeBSplineEdge(c.poles.flat(), [], c.knots, c.mults, 3);
+      }
       if (s.t === "closedSpline") return k.interpolatePoints(s.through.map(on), true);
       return k.makeCircleArc(on(s.c), vec([0, 0, 1]), s.r, s.a0, s.a1);
     });

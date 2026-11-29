@@ -256,15 +256,41 @@ test("a fillet built along a cone or sphere matches the kernel's where it can bu
   }
 });
 
-test("a refused fillet whose edges meet at a corner stays an error", async () => {
+test("a refused fillet whose edges meet at a corner is mitered as the kernel does it", async () => {
   const k = await getKernel();
-  const solid = box(20, 20, 20).named("b").fillet(2, edges.of("b.top"));
+  const L = polygon([[0, 0], [40, 0], [40, 20], [20, 20], [20, 40], [0, 40]]);
+  const star = polygon(Array.from({ length: 10 }, (_, i) => {
+    const a = (i * Math.PI) / 5, r = i % 2 ? 8 : 20;
+    return [r * Math.cos(a), r * Math.sin(a)] as [number, number];
+  }));
+  const floor = box(120, 120, 5).named("floor").translate(0, 0, -5);
+  const solids = [
+    box(20, 20, 20).named("b").fillet(2, edges.of("b.top")),
+    extrude(L, 10).named("b").fillet(2, edges.of("b.top")),
+    extrude(star, 10).named("b").union(floor).fillet(1.5, edges.between("b", "floor.top")),
+  ];
+  const kernel = k.filletWithHistory;
+  for (const solid of solids) {
+    const volume = async () => (await build(part("F", () => solid)())).model.parts[0]!.volume;
+    const want = await volume();
+    k.filletWithHistory = () => { throw new Error("refused for the test"); };
+    try {
+      assert.ok(Math.abs((await volume()) - want) < 1e-4 * want);
+    } finally {
+      k.filletWithHistory = kernel;
+    }
+  }
+});
+
+test("a refused fillet with three edges at one corner stays an error", async () => {
+  const k = await getKernel();
+  const solid = box(20, 20, 20).named("b").fillet(2, edges.of("b"));
   const kernel = k.filletWithHistory;
   k.filletWithHistory = () => { throw new Error("refused for the test"); };
   try {
     await assert.rejects(build(part("F", () => solid)()), (e: CadError) => {
       assert.equal(e.code, "OP_FAILED");
-      assert.match(e.message, /meet at a corner/);
+      assert.match(e.message, /three or more selected edges meet/);
       return true;
     });
   } finally {
@@ -509,6 +535,19 @@ test("a spline honors given tangents, and tangentSpline leaves the last segment 
   const smooth = path([0, 0]).line([5, 0]).tangentSpline([[8, 2], [12, 6]]).close().segments[1]!;
   if (smooth.t !== "spline") throw new Error("expected a spline");
   assert.deepEqual(smooth.start, [1, 0]);
+});
+
+test("a spline through mirrored points is mirrored, with no bulge at its end", async () => {
+  // OCCT's own interpolation scales the end tangent from the first points, which breaks this symmetry.
+  const arch = path([-40, 0]).spline([[-30, 25], [-10, 31], [10, 31], [30, 25], [40, 0]], { start: [0, 1], end: [0, -1] }).line([-40, 0]).close();
+  const k = await getKernel();
+  const solid = [...(await build(part("Arch", () => ({ solid: extrude(arch, 1) }))())).shapes.values()][0]!;
+  const spline = k.getSubShapes(solid, "edge").find((e) => k.curveData(e).kind === "bspline" && k.getBoundingBox(e).zmax < 0.5)!;
+  const r = k.curveParameters(spline);
+  for (let i = 0; i <= 20; i++) {
+    const p = k.curvePointAtParam(spline, r.first + ((r.last - r.first) * i) / 20);
+    assert.ok(k.distanceBetween(k.makeVertex(-p.x, p.y, p.z), spline) < 1e-6, `mirror of point ${i} is off the curve`);
+  }
 });
 
 test("a closed spline and its offset build a smooth solid with one named wall", async () => {
