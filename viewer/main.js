@@ -154,7 +154,7 @@ async function loadModel() {
     const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 28), edgeMaterial);
     const part = {
       info, mesh, edges, geometry, groups: m.faceGroups, matrix: new THREE.Matrix4(),
-      faceGeom: m.faceGeom ?? [], edgeGeom: m.edges ?? [],
+      faceGeom: m.faceGeom ?? [], edgeGeom: m.edges ?? [], sheets: m.sheets ?? [],
     };
     bindPose(mesh, part.matrix);
     bindPose(edges, part.matrix);
@@ -163,9 +163,9 @@ async function loadModel() {
   }
   sheets = [];
   for (const [path, part] of parts) {
-    for (const surface of part.info.surfaces ?? []) {
+    for (const [i, surface] of (part.info.surfaces ?? []).entries()) {
       if (!surface.shown) continue;
-      const group = sheetObject(surface, surface.net);
+      const group = surface.net ? sheetObject(surface, surface.net) : meshedSheet(part.sheets.find((s) => s.surface === i));
       bindPose(group, part.matrix);
       world.add(group);
       sheets.push({ path, surface, group, mesh: group.children[0] });
@@ -524,6 +524,20 @@ function sheetObject(surface, points, material = sheetMaterial) {
   }
   return group;
 }
+/** A sheet the kernel meshed, over a surface with no control net, with its faces' edges. */
+function meshedSheet(s) {
+  const group = new THREE.Group();
+  group.add(new THREE.Mesh(geometryOf(s), sheetMaterial));
+  const lines = s.edges.flatMap((e) => {
+    const out = [];
+    for (let i = 0; i + 5 < e.length; i += 3) out.push(...e.slice(i, i + 6));
+    return out;
+  });
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(lines, 3));
+  group.add(new THREE.LineSegments(g, edgeMaterial));
+  return group;
+}
 /** Shows the net of the surface with this key, if the model still has it. Only a part file's own surfaces can be moved. */
 function openNet(key) {
   closeNetObjects();
@@ -531,7 +545,7 @@ function openNet(key) {
   if (!key) return renderDesign();
   for (const [path, part] of parts) {
     const surface = (part.info.surfaces ?? []).find((s) => surfaceKey(s) === key);
-    if (!surface) continue;
+    if (!surface?.net) continue;
     const solo = model.parts.length === 1 && path === "";
     const group = new THREE.Group();
     const lines = new THREE.LineSegments(new THREE.BufferGeometry(), netLineMaterial);
@@ -558,6 +572,11 @@ function closeNetObjects() {
   net = null;
 }
 function toggleNet(path, surface) {
+  // With no net to open, its source is all there is to show.
+  if (!surface.net) {
+    openNet(null);
+    return showSource(surface.src);
+  }
   const key = surfaceKey(surface);
   openNet(netKey === key ? null : key);
   if (netKey) showSource(surface.src);
@@ -1412,7 +1431,7 @@ function featureRow(path, s, depth) {
 /** A surface: clicking opens its control net to drag. */
 function surfaceRow(path, s, depth) {
   const b = row(s.name, s.shown ? "" : "used", netKey === surfaceKey(s), () => toggleNet(path, s));
-  b.title = "Surface: click to show its control net";
+  b.title = s.net ? "Surface: click to show its control net" : "Surface: click to show its source";
   kindIcon(b, "i-surface", "Surface");
   indent(b, depth);
   return b;

@@ -320,10 +320,14 @@ function faceBases(out: BuildOutput, part?: string) {
     total += p.faces.length;
   }
   // Shown surfaces draw as sheets, each its own face after the parts' faces, so they take no tag.
-  const sheets = parts.flatMap((p) => (p.surfaces ?? []).filter((f) => f.shown)).map((f, i): MeshData => {
+  const sheets = parts.flatMap((p) => {
+    const made = out.meshes.find((m) => m.path === p.path)?.sheets;
+    return (p.surfaces ?? []).flatMap((f, i) => (f.shown ? [{ f, mesh: made?.find((s) => s.surface === i) }] : []));
+  }).map(({ f, mesh }, i): MeshData => {
     const path = `~sheet${i}`;
     faceBase.set(path, total + i);
-    const { positions, indices } = sampleSurface(f);
+    if (mesh) return { path, positions: mesh.positions, normals: mesh.normals, indices: mesh.indices, faceGroups: [0, mesh.indices.length / 3, 0] };
+    const { positions, indices } = sampleSurface({ ...f, net: f.net!, degree: f.degree! });
     return { path, positions, normals: gridNormals(positions, Math.sqrt(positions.length / 3)), indices: Uint32Array.from(indices), faceGroups: [0, indices.length / 3, 0] };
   });
   return { parts, faceBase, meshes: [...out.meshes.filter((m) => !part || m.path === part), ...sheets] };

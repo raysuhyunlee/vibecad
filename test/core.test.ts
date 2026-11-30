@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   assembly, box, check, circle, closedSpline, cone, cylinder, edges, extrude, helix, importStep, knurl, loft, mate, minClearance, motion, multiSection, noCollision, offset, onEdge, onFace, outerTangent, part, path,
-  plane, polygon, port, railRevolve, rect, revolute, revolve, roundedRect, slider, sphere, spine, surface, sweep, thicken, thread, world,
+  plane, polygon, port, railRevolve, railRevolveSurface, rect, revolute, revolve, roundedRect, slider, sphere, spine, surface, sweep, thicken, thread, world,
 } from "../src/index.ts";
 import { build, CadError, getKernel, type KeptFeature, type PartStore } from "../src/eval.ts";
 import type { Vec3 } from "../src/lang.ts";
@@ -583,6 +583,163 @@ test("a rail revolve follows its rail, and on a circle matches a revolve", async
   await assert.rejects(fail(() => railRevolve(dome, circle(5, [50, 0]))), (e: CadError) => e.code === "BAD_RAIL");
 });
 
+test("a rail revolve surface thickens evenly around any rail, with named skins and walls", async () => {
+  const names = (m: { faces: Array<{ name: string }> }) => [...new Set(m.faces.map((f) => f.name))].sort();
+  // Upright on a circle it is a pipe. Drawn upward, its normal faces out.
+  const pipe = railRevolveSurface(path([30, 0]).line([30, 10]).open(), circle(30));
+  const out = await facesOf(thicken(pipe, 1).named("t"));
+  closeTo(out.volume, Math.PI * (31 ** 2 - 30 ** 2) * 10, 1e-3);
+  assert.deepEqual(names(out), ["t.bottom", "t.end", "t.start", "t.top"]);
+  for (const f of out.faces) if (f.name === "t.start" || f.name === "t.end") closeTo(f.center[2], f.name === "t.start" ? 0 : 10);
+  closeTo((await facesOf(thicken(pipe, -1))).volume, Math.PI * (30 ** 2 - 29 ** 2) * 10, 1e-3);
+  const down = railRevolveSurface(path([30, 10]).line([30, 0]).open(), circle(30));
+  closeTo((await facesOf(thicken(down, 1))).volume, Math.PI * (30 ** 2 - 29 ** 2) * 10, 1e-3);
+  // An arc drawn clockwise runs the same way as its path.
+  const bulge = railRevolveSurface(path([30, 0]).arc([20, 5], [30, 10]).open(), circle(30));
+  const pinch = railRevolveSurface(path([30, 0]).arc([40, 5], [30, 10], false).open(), circle(30));
+  for (const s of [bulge, pinch]) {
+    const [grown, shrunk] = [(await facesOf(thicken(s, 1))).bbox.max[0], (await facesOf(thicken(s, -1))).bbox.max[0]];
+    assert.ok(grown > shrunk + 0.5, `${grown} > ${shrunk}`);
+  }
+  // A dome closes on the axis, so it has no wall at its end. The rails are a spline, then lines and arcs.
+  const rails = [closedSpline([[30, 0], [0, 25], [-28, 0], [0, -25]]), roundedRect(60, 60, 8)];
+  for (const rail of rails) {
+    const dome = railRevolveSurface(path([30, 0]).spline([[24, 12], [0, 20]], { start: [0, 1], end: [-1, 0] }).open(), rail);
+    const up = await facesOf(thicken(dome, 1).named("d"));
+    assert.deepEqual(names(up), ["d.bottom", "d.start", "d.top"]);
+    closeTo(up.bbox.max[2], 21, 1e-3);
+    const area = up.faces.filter((f) => f.name === "d.bottom").reduce((t, f) => t + f.area, 0);
+    const under = await facesOf(thicken(dome, -1));
+    // Growing and shrinking even out, up to the surface's total curvature.
+    closeTo((up.volume + under.volume) / (2 * area), 1, 0.003);
+  }
+  // A wall, a rounded corner and a flat lid, with each side's skins named after them.
+  const section = path([30, 0]).line([30, 10]).named("wall").round(3).named("bend").line([0, 10]).named("lid").open();
+  const cup = railRevolveSurface(section, circle(30));
+  for (const t of [1, -1]) {
+    const made = await facesOf(thicken(cup, t).named("c"));
+    assert.deepEqual(names(made), ["c.bottom.bend", "c.bottom.lid", "c.bottom.wall", "c.start", "c.top.bend", "c.top.lid", "c.top.wall"]);
+    closeTo(made.bbox.max[2], t > 0 ? 11 : 10);
+  }
+  const ring = path([30, 0]).line([30, 10]).round(3).line([20, 10]).open();
+  for (const t of [1, -1]) {
+    const made = await facesOf(thicken(railRevolveSurface(ring, roundedRect(60, 60, 8)), t).named("r"));
+    assert.deepEqual(names(made), [0, 1, 2].map((i) => `r.bottom[${i}]`).concat("r.end", "r.start", [0, 1, 2].map((i) => `r.top[${i}]`) as never[]).sort());
+  }
+});
+
+test("a thickened spline is one face however many points it has, and its volume is right", async () => {
+  const k = await getKernel();
+  const meshVolume = (out: Awaited<ReturnType<typeof build>>) => {
+    const { positions: p, indices } = k.meshShape(out.shapes.get("")!, { linearDeflection: 0.01, angularDeflection: 0.1 });
+    let sum = 0;
+    for (let i = 0; i < indices.length; i += 3) {
+      const [a, b, c] = [0, 1, 2].map((j) => [...p.subarray(3 * indices[i + j]!, 3 * indices[i + j]! + 3)]) as [number[], number[], number[]];
+      sum += (a[0]! * (b[1]! * c[2]! - b[2]! * c[1]!) - a[1]! * (b[0]! * c[2]! - b[2]! * c[0]!) + a[2]! * (b[0]! * c[1]! - b[1]! * c[0]!)) / 6;
+    }
+    return sum;
+  };
+  const rail = closedSpline(Array.from({ length: 20 }, (_, i): [number, number] => {
+    const a = (i * Math.PI) / 10;
+    return [30 * Math.cos(a), 24 * Math.sin(a)];
+  }));
+  const section = path([30, 0]).spline([[28, 8], [15, 15]], { start: [0, 1], end: [-1, 0] }).named("shoulder").line([0, 15]).named("crown").open();
+  for (const t of [1, -1]) {
+    const out = await build(part("P", () => thicken(railRevolveSurface(section, rail), t).named("s"))());
+    const { faces, volume } = out.model.parts[0]!;
+    assert.deepEqual(faces.map((f) => f.id).sort(), ["s.bottom.crown", "s.bottom.shoulder", "s.start", "s.top.crown", "s.top.shoulder"]);
+    assert.deepEqual(faces.filter((f) => f.name.endsWith("crown")).map((f) => f.surface), ["plane", "plane"]);
+    assert.ok(faces.every((f) => f.surface !== "offset"));
+    closeTo(volume / meshVolume(out), 1, 2e-3);
+  }
+  // A net of many spans is measured right too.
+  const net = Array.from({ length: 8 }, (_, i) => Array.from({ length: 8 }, (_, j): Vec3 => [(i * 80) / 7, (j * 80) / 7, 8 * Math.sin(i * 1.3) * Math.cos(j * 1.1)]));
+  const wavy = await build(part("W", () => thicken(surface(net), 1).named("w"))());
+  closeTo(wavy.model.parts[0]!.volume / meshVolume(wavy), 1, 2e-3);
+  assert.deepEqual(wavy.model.parts[0]!.faces.map((f) => f.id).sort(), ["w.bottom", "w.top", "w.u0", "w.u1", "w.v0", "w.v1"]);
+});
+
+test("only a smooth surface thickens", async () => {
+  const bends = (degrees: number, at: string) => (e: CadError) =>
+    e.code === "BAD_SURFACE" && e.message.includes(`bends ${degrees} degrees at `) && e.message.endsWith(at);
+  const thick = (s: Parameters<typeof thicken>[0], t = 1) => build(part("P", () => thicken(s, t))());
+  const upright = path([30, 0]).line([30, 10]);
+  // A section corner, on either side and on any rail, though some of these would pass the kernel. It bends more
+  // where the rail reaches farther, as at a rounded square's corners.
+  const corner = path([30, 0]).line([30, 10]).line([20, 20]).open();
+  for (const [rail, degrees] of [[circle(30), 45], [roundedRect(60, 60, 8), 52.39]] as const) {
+    for (const t of [1, -1]) await assert.rejects(thick(railRevolveSurface(corner, rail), t), bends(degrees, ", 10]"));
+  }
+  // A rail corner, and a tip on the axis, also away from the origin.
+  await assert.rejects(thick(railRevolveSurface(upright.open(), rect(60, 60))), (e: CadError) => e.code === "BAD_SURFACE" && /bends 90 degrees/.test(e.message));
+  // A rail of one spline that comes back to its start at a corner, so its faces meet themselves there.
+  const drop = path([30, 0]).spline([[0, 20], [-20, 0], [0, -20], [30, 0]], { start: [-1, 1], end: [1, 1] }).close();
+  await assert.rejects(thick(railRevolveSurface(upright.open(), drop)), bends(90, "]"));
+  const cone = path([30, 0]).line([0, 30]).open();
+  await assert.rejects(thick(railRevolveSurface(cone, circle(30))), bends(45, "[0, 0, 30]"));
+  await assert.rejects(thick(railRevolveSurface(cone, circle(30), plane([5, 0, 0], "x"))), bends(45, "[35, 0, 0]"));
+  // A net of degree 1 is creased where it bends, and not where it is flat. A creased surface can still be shown.
+  const roof = (z: number, degree: number) => surface([[[0, 0, 0], [0, 10, 0]], [[10, 0, z], [10, 10, z]], [[20, 0, 0], [20, 10, 0]]], { degree: [degree, 1] });
+  await assert.rejects(thick(roof(10, 1)), bends(90, ", 10]"));
+  await thick(roof(2, 2));
+  await build(part("Shown", () => ({ surfaces: { roof: roof(10, 1), sharp: railRevolveSurface(corner, circle(30)) } }))());
+  // Up to 0.1 degree counts as smooth.
+  const slight = (degrees: number) => railRevolveSurface(path([30, 0]).line([30, 10]).line([30 - 10 * Math.tan((degrees * Math.PI) / 180), 20]).open(), circle(30));
+  await assert.rejects(thick(slight(0.12)), bends(0.12, ", 10]"));
+  await thick(slight(0.08));
+});
+
+test("a rail revolve surface follows its plane or face, shows as a sheet, and splits", async () => {
+  const dome = path([30, 0]).spline([[24, 12], [0, 20]], { start: [0.3, 1], end: [-1, 0] });
+  const section = path([30, 0]).spline([[18, 14], [0, 20]], { start: [-1, 1], end: [-1, 0] }).open();
+  const base = box(100, 100, 5).named("base");
+  const on = onFace(base, "base.top", { x: "x" });
+  const cap = railRevolveSurface(section, circle(30), on).named("cap");
+  const solid = await facesOf(thicken(cap, 1).named("t"));
+  closeTo(solid.bbox.max[2], 26, 1e-3);
+  assert.deepEqual([...new Set(solid.faces.map((f) => f.name))].sort(), ["t.bottom", "t.start", "t.top"]);
+  const side = await facesOf(thicken(railRevolveSurface(section, circle(30), plane([0, 0, 0], "x")), 1).named("t"));
+  closeTo(side.bbox.max[0], 21, 1e-3);
+  assert.deepEqual([...new Set(side.faces.map((f) => f.name))].sort(), ["t.bottom", "t.start", "t.top"]);
+
+  const out = await build(part("Sheet", () => ({ surfaces: { cap } }))());
+  const info = out.model.parts[0]!.surfaces[0]!;
+  assert.deepEqual([info.name, info.shown, info.net], ["cap", true, undefined]);
+  assert.equal(out.meshes[0]!.sheets!.length, 1);
+  assert.ok(out.meshes[0]!.sheets![0]!.edges.length > 0);
+  closeTo(out.model.parts[0]!.bbox.max[2], 25, 1e-3);
+  // In an assembly the sheet moves with its part.
+  const Held = part("Held", () => ({ solid: base, surfaces: { cap }, ports: { top: port([0, 0, 25]) } }));
+  const Post = part("Post", () => ({ solid: box(1, 1, 1), ports: { at: port([0, 0, 100], [0, 0, -1]) } }));
+  const placed = await build(assembly("A", () => {
+    const post = Post(), held = Held();
+    return { parts: { post, held }, mates: [mate(post.port("at"), held.port("top"))] };
+  })());
+  const i = placed.model.parts.findIndex((p) => p.path === "held");
+  const z = placed.meshes[i]!.sheets![0]!.positions.filter((_, j) => j % 3 === 2);
+  closeTo(Math.max(...z), 100, 1e-3);
+
+  // The block is inside the rail, so the dome covers it.
+  const low = railRevolveSurface(section, circle(30));
+  const block = box(20, 20, 30).named("block");
+  const below = await facesOf(block.split(low).named("roof")), above = await facesOf(block.split(low, { keep: "above" }).named("roof"));
+  closeTo(below.volume + above.volume, 12000, 1e-2);
+  closeTo(below.bbox.max[2], 20, 1e-3);
+  assert.ok(below.faces.some((f) => f.name === "roof"));
+  const fail = (f: () => ReturnType<typeof box>) => build(part("P", f)());
+  const code = (c: string, text: RegExp) => (e: CadError) => e.code === c && text.test(e.message);
+  await assert.rejects(fail(() => box(100, 100, 30).split(low)), code("BAD_SURFACE", /reach past/));
+  const pipe = railRevolveSurface(path([30, 0]).line([30, 10]).open(), circle(30));
+  await assert.rejects(fail(() => block.split(pipe)), code("BAD_SURFACE", /cross it once/));
+  await assert.rejects(fail(() => block.split(railRevolveSurface(path([30, 0]).line([30, 10]).line([0, 10]).open(), circle(30)))), code("BAD_SURFACE", /cross it once/));
+
+  await assert.rejects(fail(() => thicken(railRevolveSurface(path([20, 0]).line([20, 10]).open(), circle(30)), 1)), code("BAD_PROFILE", /touch the rail/));
+  await assert.rejects(fail(() => thicken(railRevolveSurface(path([30, 0]).line([0, 10]).line([30, 20]).open(), circle(30)), 1)), code("BAD_SURFACE", /one connected/));
+  assert.throws(() => railRevolveSurface(dome.close() as never, circle(30)), /must be open/);
+  assert.throws(() => path([0, 0]).line([1, 0]).line([0, 1]).line([0, 0]).open(), /use close/);
+  assert.throws(() => path([0, 0]).line([1, 0]).round(0.1).open(), /end of an open path/);
+});
+
 test("scale stretches along each axis and keeps face names", async () => {
   const even = await facesOf(cylinder(5, 10).named("c").scale(2));
   closeTo(even.volume, 8 * Math.PI * 250);
@@ -695,8 +852,8 @@ const surfaceOf = async (s: ReturnType<typeof multiSection>) => (await build(par
 /** The point and unit normal of a built surface at u, v. */
 const evalNet = (s: Awaited<ReturnType<typeof surfaceOf>>, u: number, v: number) => {
   const at = (a: number, b: number) => {
-    const bu = basis(s.knots![0], s.net.length, 3, a), bv = basis(s.knots![1], s.net[0]!.length, 3, b);
-    return [0, 1, 2].map((c) => s.net.reduce((t, r, i) => t + r.reduce((q, p, j) => q + bu[i]! * bv[j]! * p[c]!, 0), 0));
+    const bu = basis(s.knots![0], s.net!.length, 3, a), bv = basis(s.knots![1], s.net![0]!.length, 3, b);
+    return [0, 1, 2].map((c) => s.net!.reduce((t, r, i) => t + r.reduce((q, p, j) => q + bu[i]! * bv[j]! * p[c]!, 0), 0));
   };
   const e = 1e-5, slope = (p: number[], q: number[]) => p.map((x, i) => x - q[i]!);
   const du = slope(at(Math.min(1, u + e), v), at(Math.max(0, u - e), v)), dv = slope(at(u, Math.min(1, v + e)), at(u, Math.max(0, v - e)));
@@ -711,7 +868,7 @@ test("a multi-section surface runs through its sections and follows its guides",
   // The middle section is an arc, so the surface bulges to it.
   const three = await surfaceOf(multiSection([spine([0, 0, 0]).line([10, 0, 0]), spine([0, 10, 0]).arc([5, 10, 3], [10, 10, 0]), spine([0, 20, 0]).line([10, 20, 0])]));
   closeTo(evalNet(three, 0.5, 0.5).p[2]!, 3, 1e-3);
-  assert.ok(three.editable.flat().every((e) => !e));
+  assert.ok(three.editable!.flat().every((e) => !e));
   // Guides bow the sides by 2 and 4; past their ends the sections are trimmed, corner and all.
   const bowed = await surfaceOf(multiSection([
     spine([-5, 0, 5]).line([-5, 0, 0]).line([15, 0, 0]), spine([0, 20, 0]).line([10, 20, 0]),

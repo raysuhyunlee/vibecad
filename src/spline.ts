@@ -95,3 +95,59 @@ export function solve<T extends number[]>(A: number[][], B: T[]): T[] {
   }
   return R;
 }
+
+/** A NURBS curve, with each knot once beside its multiplicity. */
+export type Nurbs = { degree: number; poles: Vec3[]; weights: number[]; knots: number[]; mults: number[]; periodic: boolean };
+
+/**
+ * The curve cut into pieces, in order, at each knot repeated as often as the degree, where it can kink. A periodic
+ * curve opens at its seam. Exact: it only inserts knots.
+ */
+export function smoothPieces(c: Nurbs): Nurbs[] {
+  const p = c.degree, first = c.knots[0]!, last = c.knots.at(-1)!;
+  // Weighted poles, so inserting a knot into a rational curve is linear.
+  let poles = c.poles.map((q, i) => [...q.map((x) => x * c.weights[i]!), c.weights[i]!]);
+  let flat = c.knots.flatMap((t, i) => Array<number>(c.mults[i]!).fill(t));
+  if (c.periodic) {
+    // Unrolled past both ends of one period, so the seam can be cut like any other knot.
+    const m = c.mults[0]!, around = flat.slice(0, flat.length - m), n = around.length;
+    flat = Array.from({ length: n + 2 * p + 2 - m }, (_, j) => {
+      const i = j - (p + 1 - m);
+      return around[((i % n) + n) % n]! + (last - first) * Math.floor(i / n);
+    });
+    poles = Array.from({ length: flat.length - p - 1 }, (_, i) => poles[i % n]!);
+  }
+  const same = (a: number, b: number) => Math.abs(a - b) < 1e-12 * Math.max(1, last - first);
+  const count = (t: number) => flat.filter((x) => same(x, t)).length;
+  const cuts = c.knots.filter((_, i) => i === 0 || i === c.knots.length - 1 || c.mults[i]! >= p);
+  for (const t of cuts) {
+    for (let m = count(t); m < p; m++) {
+      const span = flat.findLastIndex((x) => x < t || same(x, t));
+      const old = poles;
+      poles = Array.from({ length: old.length + 1 }, (_, i) => {
+        if (i <= span - p) return old[i]!;
+        if (i > span - m) return old[i - 1]!;
+        const f = (t - flat[i]!) / (flat[i + p]! - flat[i]!);
+        return old[i]!.map((x, d) => f * x + (1 - f) * old[i - 1]![d]!);
+      });
+      flat.splice(span + 1, 0, t);
+    }
+  }
+  return cuts.slice(0, -1).map((a, i) => {
+    const b = cuts[i + 1]!;
+    const own = poles.slice(flat.findLastIndex((x) => x < a || same(x, a)) - p, flat.findIndex((x) => same(x, b)));
+    const inner = c.knots.filter((t) => t > a && t < b);
+    return {
+      degree: p, poles: own.map((q) => [q[0]! / q[3]!, q[1]! / q[3]!, q[2]! / q[3]!] as Vec3), weights: own.map((q) => q[3]!),
+      knots: [a, ...inner, b], mults: [p + 1, ...inner.map(count), p + 1], periodic: false,
+    };
+  });
+}
+/** A piece run the other way. */
+export function reversed(c: Nurbs): Nurbs {
+  const ends = c.knots[0]! + c.knots.at(-1)!;
+  return {
+    ...c, poles: [...c.poles].reverse(), weights: [...c.weights].reverse(),
+    knots: c.knots.map((t) => ends - t).reverse(), mults: [...c.mults].reverse(),
+  };
+}

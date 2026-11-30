@@ -4,10 +4,10 @@ import { existsSync, readFileSync } from "node:fs";
 import { BooleanOp, JoinType, OcctKernel, SweepMode, TransitionMode, type EvolutionData, type LabelTag, type ShapeHandle } from "occt-wasm";
 import { netCoords } from "./net.ts";
 import { blendSections, FIT, meet, Track, type SectionSurface, type Support } from "./sections.ts";
-import { interpolateWithTangents } from "./spline.ts";
+import { interpolateWithTangents, reversed, smoothPieces, type Nurbs } from "./spline.ts";
 import {
-  BODY, EdgeSel, Instance, isWorld, MultiSection, NetSurface, originOf, Solid, Spine, world,
-  EASES, type CheckDef, type Ease, type EdgeRef, type FaceRef, type Helix, type JointDef, type KnurlPattern, type MateDef, type MotionDef, type Plane, type PortDef, type PortRef, type Profile, type Query, type Src, Surface, type Vec3,
+  BODY, EdgeSel, Instance, isWorld, MultiSection, NetSurface, originOf, RailRevolveSurface, Solid, Spine, world,
+  EASES, type CheckDef, type Ease, type EdgeRef, type FaceRef, type Helix, type JointDef, type KnurlPattern, type MateDef, type MotionDef, type OpenProfile, type Plane, type PortDef, type PortRef, type Profile, type Query, type Src, Surface, type Vec3,
 } from "./lang.ts";
 
 const HASH_BOUND = 2147483647;
@@ -38,14 +38,15 @@ export class CadError extends Error {
 export interface SurfaceInfo {
   name: string;
   src: Src;
-  net: Vec3[][];
-  degree: [number, number];
+  /** Absent, with degree and editable, for a surface of several faces; it has a mesh in its part's `sheets` when shown. */
+  net?: Vec3[][];
+  degree?: [number, number];
   weights?: number[][];
   /** Flat knots along u and v; uniform and clamped without them. */
   knots?: [number[], number[]];
   shown: boolean;
   /** Per point, whether the app can move it: its numbers are written as numbers in the call. */
-  editable: boolean[][];
+  editable?: boolean[][];
 }
 export interface FaceInfo {
   /** Unique within the part: "<name>" or "<name>~2" when a face was split. */
@@ -140,6 +141,17 @@ export interface MeshData {
   faceGeom?: FaceGeom[];
   /** The solid's edges, for picking and measuring in the viewer. */
   edges?: EdgeGeom[];
+  /** The part's shown surfaces that have no control net. */
+  sheets?: SheetMesh[];
+}
+export interface SheetMesh {
+  /** The surface's index in its part's `surfaces`. */
+  surface: number;
+  positions: Float32Array;
+  normals: Float32Array;
+  indices: Uint32Array;
+  /** Its faces' edges, as polylines. */
+  edges: number[][];
 }
 /** A plane has `origin` and `normal`; a cylinder, cone, sphere or torus has `origin` and `axis`, and a radius when it has one. */
 export interface FaceGeom {
@@ -219,7 +231,7 @@ export interface KeptFeature {
  * Kept features from another version are rebuilt. Bump this when a change to evaluation can change
  * any feature's solid or face names; the pinned kernel version counts on its own.
  */
-export const FEATURES_VERSION = `6/occt-wasm@${JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies["occt-wasm"]}`;
+export const FEATURES_VERSION = `8/occt-wasm@${JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies["occt-wasm"]}`;
 /** One part's feature results by key, so a changed part rebuilds only the features after the change. `put` gets every feature the build used, kept or new. */
 export interface FeatureStore {
   get(key: string): KeptFeature | undefined;
@@ -236,7 +248,12 @@ export function getKernel() {
 /** What an error names: the feature or surface at fault. */
 type Where = { op: string; src: Src };
 type Net = { net: Vec3[][]; degree: [number, number]; weights?: number[][]; knots?: [number[], number[]] };
-type Nurbs = { degree: number; poles: Vec3[]; weights: number[]; knots: number[]; mults: number[]; periodic: boolean };
+/** A bend in a surface with no radius, in degrees, and where it is. */
+type Crease = { angle: number; at: Vec3 };
+/** thicken takes creases up to this many degrees; they part or overlap its far side by the thickness times the angle in radians. */
+const SMOOTH = 0.1;
+/** A surface as a face or a shell, with the section segment each face came from, and its points on the axis as creases. */
+type Sheet = { shape: ShapeHandle; segOf: Map<number, number>; start: ShapeHandle; end: ShapeHandle; tips: Crease[] };
 
 class Evaluator {
   readonly k: OcctKernel;
@@ -245,6 +262,7 @@ class Evaluator {
   store: FeatureStore | undefined;
   readonly keys = new Map<Solid, string>();
   readonly sectionNets = new Map<Surface, SectionSurface>();
+  readonly sheets = new Map<Surface, Sheet>();
   constructor(k: OcctKernel) {
     this.k = k;
   }
@@ -553,7 +571,7 @@ class Evaluator {
   }
 
   /** Resolves a sketch on a named face to numbers, from the solid as it stands at that feature. */
-  sketchPlane(n: Solid, on: Plane | FaceRef | undefined): Plane | undefined {
+  sketchPlane(n: Where, on: Plane | FaceRef | undefined): Plane | undefined {
     if (!on || !("face" in on)) return on;
     const k = this.k;
     const f = this.namedFace(n, this.eval(on.solid), on.face);
@@ -573,7 +591,7 @@ class Evaluator {
   }
 
   /** The one face of e with this id or name. */
-  namedFace(n: Solid, e: Evaluated, id: string): ShapeHandle {
+  namedFace(n: Where, e: Evaluated, id: string): ShapeHandle {
     const seen = new Map<string, number>();
     const listed = this.faces(e.shape).flatMap((f) => {
       const name = e.tags.get(this.hash(f))?.name;
@@ -808,26 +826,9 @@ class Evaluator {
    */
   railRevolve(n: Solid, p: Profile, rail: Profile): Evaluated {
     const k = this.k;
-    const bad = (code: string, msg: string, hint: string) => new CadError(code, msg, n.src, hint);
     const sources = this.segmentEdges(p);
     const section = this.face(n, p, sources);
-    const box = k.getBoundingBox(section);
-    if (box.xmin < -1e-7) throw bad("BAD_PROFILE", `the section reaches x = ${round(box.xmin)}, across the axis`, "The section's x is the radius from the axis; keep it at 0 or more.");
-    const railFace = this.face(n, rail, this.segmentEdges(rail));
-    if (k.distanceBetween(railFace, k.makeVertex(0, 0, 0)) > 1e-9 || k.distanceBetween(k.outerWire(railFace), k.makeVertex(0, 0, 0)) < 1e-6) {
-      throw bad("BAD_RAIL", "the rail does not go around the axis", "Draw the rail around the origin of its plane, where the axis is.");
-    }
-    // The section is the true cut on +x, and its point on the rail there follows the rail all the way around.
-    const crossings = k.getSubShapes(k.section(k.outerWire(railFace), k.makeLineEdge(vec([0, 0, 0]), vec([1e6, 0, 0]))), "vertex")
-      .map((v) => k.vertexPosition(v).x)
-      .filter((x, i, all) => all.findIndex((y) => Math.abs(x - y) < 1e-7) === i);
-    if (crossings.length !== 1) {
-      throw bad("BAD_RAIL", `the rail crosses +x ${crossings.length} times, not once`, "Every ray from the axis should cross the rail once.");
-    }
-    const R = crossings[0]!;
-    if (k.distanceBetween(k.outerWire(section), k.makeVertex(R, 0, 0)) > 1e-6) {
-      throw bad("BAD_PROFILE", `the section does not touch the rail at [${round(R)}, 0]`, `Draw the section at true size on +x, through [${round(R)}, 0], where the rail crosses +x at height 0.`);
-    }
+    const { R, railFace } = this.railReach(n, k.outerWire(section), rail);
     const railCurves = k.getSubShapes(k.outerWire(railFace), "edge").map((e) => this.nurbsOf(e));
     const made: Array<{ f: ShapeHandle; seg: number }> = [];
     const edges = k.getSubShapes(k.outerWire(section), "edge");
@@ -854,13 +855,7 @@ class Evaluator {
         continue;
       }
       for (const r of railCurves) {
-        made.push({ seg, f: k.nurbsSurface({
-          degreeU: r.degree, degreeV: c.degree,
-          poles: r.poles.map((P) => c.poles.map((Q) => vec([(P[0] * Q[0]) / R, (P[1] * Q[0]) / R, Q[1]]))),
-          weights: r.weights.map((a) => c.weights.map((b) => a * b)),
-          knotsU: r.knots, knotsV: c.knots, multiplicitiesU: r.mults, multiplicitiesV: c.mults,
-          periodicU: r.periodic, periodicV: c.periodic,
-        }) });
+        made.push({ seg, f: this.railPatch(r, c, R) });
       }
     }
     const sewn = k.sewAndSolidify(made.map((m) => m.f), 1e-6);
@@ -876,6 +871,140 @@ class Evaluator {
       tags.set(this.hash(f), { name: `${n.name}.${name}`, node: n });
     }
     return { shape, tags };
+  }
+
+  /** Checks a rail and a section's wire against each other, and gives the rail's reach on +x. */
+  railReach(n: Where, section: ShapeHandle, rail: Profile): { R: number; railFace: ShapeHandle } {
+    const k = this.k;
+    const bad = (code: string, msg: string, hint: string) => new CadError(code, msg, n.src, hint);
+    const box = k.getBoundingBox(section);
+    if (box.xmin < -1e-7) throw bad("BAD_PROFILE", `the section reaches x = ${round(box.xmin)}, across the axis`, "The section's x is the radius from the axis; keep it at 0 or more.");
+    const railFace = this.face(n, rail, this.segmentEdges(rail));
+    if (k.distanceBetween(railFace, k.makeVertex(0, 0, 0)) > 1e-9 || k.distanceBetween(k.outerWire(railFace), k.makeVertex(0, 0, 0)) < 1e-6) {
+      throw bad("BAD_RAIL", "the rail does not go around the axis", "Draw the rail around the origin of its plane, where the axis is.");
+    }
+    // The section is the true cut on +x, and its point on the rail there follows the rail all the way around.
+    const crossings = k.getSubShapes(k.section(k.outerWire(railFace), k.makeLineEdge(vec([0, 0, 0]), vec([1e6, 0, 0]))), "vertex")
+      .map((v) => k.vertexPosition(v).x)
+      .filter((x, i, all) => all.findIndex((y) => Math.abs(x - y) < 1e-7) === i);
+    if (crossings.length !== 1) {
+      throw bad("BAD_RAIL", `the rail crosses +x ${crossings.length} times, not once`, "Every ray from the axis should cross the rail once.");
+    }
+    const R = crossings[0]!;
+    if (k.distanceBetween(section, k.makeVertex(R, 0, 0)) > 1e-6) {
+      throw bad("BAD_PROFILE", `the section does not touch the rail at [${round(R)}, 0]`, `Draw the section at true size on +x, through [${round(R)}, 0], where the rail crosses +x at height 0.`);
+    }
+    return { R, railFace };
+  }
+
+  /** The face a rail curve and a section curve make. */
+  railPatch(r: Nurbs, c: Nurbs, R: number): ShapeHandle {
+    return this.k.nurbsSurface({
+      degreeU: r.degree, degreeV: c.degree,
+      poles: r.poles.map((P) => c.poles.map((Q) => vec([(P[0] * Q[0]) / R, (P[1] * Q[0]) / R, Q[1]]))),
+      weights: r.weights.map((a) => c.weights.map((b) => a * b)),
+      knotsU: r.knots, knotsV: c.knots, multiplicitiesU: r.mults, multiplicitiesV: c.mults,
+      periodicU: r.periodic, periodicV: c.periodic,
+    });
+  }
+
+  /**
+   * As railRevolve, from an open section. Curves are cut where a knot could hold a kink, even in the parametrization
+   * alone, as in a full circle, because the kernel cannot thicken across one.
+   */
+  railSheet(s: RailRevolveSurface): Sheet {
+    const made = this.sheets.get(s);
+    if (made) return made;
+    const k = this.k, where: Where = { op: "railRevolveSurface", src: s.src };
+    const section = this.openCurves(s.section);
+    const { R, railFace } = this.railReach(where, k.makeWire(this.segmentEdges({ segments: s.section.curve })), s.rail);
+    // Counter-clockwise about the axis, so the rail's direction cross the section's is the normal.
+    const rail = k.getSubShapes(k.outerWire(railFace), "edge").flatMap((e) => smoothPieces(this.nurbsOf(e))).map((c) => {
+      const turn = c.poles.slice(1).reduce((t, q, i) => t + c.poles[i]![0] * q[1] - c.poles[i]![1] * q[0], 0);
+      return turn < 0 ? reversed(c) : c;
+    });
+    const ring = (r: number, z: number) =>
+      r < 1e-9 ? k.makeVertex(0, 0, z) : k.makeWire(rail.map((c) =>
+        k.makeBSplineEdge(c.poles.flatMap((q) => [(q[0] * r) / R, (q[1] * r) / R, z]), c.weights, c.knots, c.mults, c.degree)));
+    const faces: Array<{ f: ShapeHandle; seg: number }> = [];
+    for (const { c, seg } of section) {
+      // A segment on the axis turns into nothing, and a flat one into a plane, as in railRevolve.
+      if (c.poles.every((q) => Math.abs(q[0]) < 1e-9)) continue;
+      const [a, b] = [c.poles[0]!, c.poles.at(-1)!];
+      if (c.poles.every((q) => Math.abs(q[1] - a[1]) < 1e-9)) {
+        const inner = Math.min(a[0], b[0]);
+        const disk = k.makeFace(ring(Math.max(a[0], b[0]), a[1]));
+        const f = inner < 1e-9 ? disk : k.addHolesInFace(disk, [k.reverseShape(ring(inner, a[1]))]);
+        const up = k.surfaceNormal(f, 0, 0).z > 0;
+        faces.push({ f: up === b[0] < a[0] ? f : k.reverseShape(f), seg });
+      } else {
+        for (const r of rail) faces.push({ f: this.railPatch(r, c, R), seg });
+      }
+    }
+    const bad = () => new CadError("BAD_SURFACE", "the section and rail do not make one connected surface", s.src,
+      "Check that every ray from the axis crosses the rail once, and that the section touches the axis only at its ends.");
+    if (!faces.length) throw bad();
+    let shape = faces[0]!.f;
+    if (faces.length > 1) {
+      const shells = k.getSubShapes(k.sew(faces.map((x) => x.f), 1e-6), "shell");
+      if (shells.length !== 1 || this.faces(shells[0]!).length !== faces.length) throw bad();
+      shape = shells[0]!;
+    }
+    if (!k.isValid(shape)) throw bad();
+    // Sewing makes the faces' sides agree, but can turn them all over.
+    const nearest = (p: Vec3) => {
+      const at = k.makeVertex(...p);
+      return faces.reduce((a, b) => (k.distanceBetween(b.f, at) < k.distanceBetween(a.f, at) ? b : a));
+    };
+    const probe = this.pointOn(this.faces(shape)[0]!);
+    if (dot(this.normalAt(this.faces(shape)[0]!, probe), this.normalAt(nearest(probe).f, probe)) < 0) shape = k.reverseShape(shape);
+    const segs = this.faces(shape).map((f) => nearest(this.pointOn(f)).seg);
+    const [from, to] = [section[0]!.c.poles[0]!, section.at(-1)!.c.poles.at(-1)!];
+    let [start, end] = [ring(from[0], from[1]), ring(to[0], to[1])];
+    // Where the section reaches the axis, its slope there makes a point, steepest where the rail comes nearest the axis.
+    const off = section.map((x) => x.c).filter((c) => c.poles.some((q) => Math.abs(q[0]) >= 1e-9));
+    const reach = k.distanceBetween(k.outerWire(railFace), k.makeVertex(0, 0, 0)) / R;
+    let tips: Crease[] = [off[0]!.poles, [...off.at(-1)!.poles].reverse()].filter(([p]) => Math.abs(p![0]) < 1e-9).map(([p, ...rest]) => {
+      const q = rest.find((x) => Math.hypot(x[0] - p![0], x[1] - p![1]) > 1e-9)!;
+      return { angle: Math.atan2(Math.abs(q[1] - p![1]), Math.abs(q[0]) * reach) / DEG, at: [0, 0, p![1]] };
+    });
+    const on = this.sketchPlane(where, s.on);
+    if (on) {
+      const m = frame(on.at, on.z, on.x);
+      [shape, start, end] = [k.transform(shape, m), k.transform(start, m), k.transform(end, m)];
+      tips = tips.map((t) => ({ ...t, at: apply(m, t.at) }));
+    }
+    const sheet = { shape, segOf: new Map(this.faces(shape).map((f, i) => [this.hash(f), segs[i]!])), start, end, tips };
+    this.sheets.set(s, sheet);
+    return sheet;
+  }
+
+  /** An open profile's segments as smooth pieces along its direction of travel. */
+  openCurves(p: OpenProfile): Array<{ c: Nurbs; seg: number }> {
+    let at: Vec3 = [p.start[0], p.start[1], 0];
+    return this.segmentEdges({ segments: p.curve }).flatMap((e, seg) => {
+      const pieces = smoothPieces(this.nurbsOf(e));
+      const gap = (q: Vec3) => Math.hypot(q[0] - at[0], q[1] - at[1]);
+      const back = gap(pieces.at(-1)!.poles.at(-1)!) < gap(pieces[0]!.poles[0]!);
+      const along = back ? pieces.reverse().map(reversed) : pieces;
+      at = along.at(-1)!.poles.at(-1)!;
+      return along.map((c) => ({ c, seg }));
+    });
+  }
+
+  /** A point inside a face, clear of its edges and holes: the middle of its largest triangle. */
+  pointOn(f: ShapeHandle): Vec3 {
+    return this.triangles(f).reduce((a, b) => (Math.hypot(...b.area) > Math.hypot(...a.area) ? b : a)).middle;
+  }
+
+  /** A face's or shell's triangles, each with its middle and its area along its normal. */
+  triangles(f: ShapeHandle): Array<{ middle: Vec3; area: Vec3 }> {
+    const { positions: p, indices } = this.k.meshShape(f, { linearDeflection: 0.05, angularDeflection: 0.3 });
+    const at = (i: number): Vec3 => [p[3 * i]!, p[3 * i + 1]!, p[3 * i + 2]!];
+    return Array.from({ length: indices.length / 3 }, (_, t) => {
+      const [a, b, c] = [0, 1, 2].map((j) => at(indices[3 * t + j]!)) as [Vec3, Vec3, Vec3];
+      return { middle: scale(add(add(a, b), c), 1 / 3), area: scale(cross(add(b, scale(a, -1)), add(c, scale(a, -1))), 0.5) };
+    });
   }
 
   /** An edge's curve as NURBS poles, weights and knots, over the edge's own range. */
@@ -1036,9 +1165,22 @@ class Evaluator {
     return blendSections(sections.map((c) => c.track), laid, support, fail);
   }
 
+  /** A surface as the kernel uses it: a face, or a shell of faces for a rail revolve. */
+  surfaceShape(surface: Surface): ShapeHandle {
+    return surface instanceof RailRevolveSurface ? this.railSheet(surface).shape : this.netFace(surface);
+  }
+
   /** A face over a whole NURBS surface, which is clamped, so it runs from corner to corner. */
-  surfaceFace(surface: Surface): ShapeHandle {
-    const s = this.netOf(surface);
+  netFace(surface: Surface): ShapeHandle {
+    const s = this.netOf(surface), [u, v] = this.netKnots(s);
+    return this.k.nurbsSurface({
+      degreeU: s.degree[0], degreeV: s.degree[1], poles: s.net.map((r) => r.map(vec)), ...(s.weights && { weights: s.weights }),
+      knotsU: u.knots, knotsV: v.knots, multiplicitiesU: u.mults, multiplicitiesV: v.mults,
+    });
+  }
+
+  /** A net's knots along u and v, each once beside its multiplicity. */
+  netKnots(s: Net) {
     const knots = (count: number, degree: number) => {
       const spans = count - degree;
       return { knots: Array.from({ length: spans + 1 }, (_, i) => i / spans), mults: Array.from({ length: spans + 1 }, (_, i) => (i === 0 || i === spans ? degree + 1 : 1)) };
@@ -1047,23 +1189,84 @@ class Evaluator {
       const each = [...new Set(flat)];
       return { knots: each, mults: each.map((t) => flat.filter((x) => x === t).length) };
     };
-    const u = s.knots ? own(s.knots[0]) : knots(s.net.length, s.degree[0]), v = s.knots ? own(s.knots[1]) : knots(s.net[0]!.length, s.degree[1]);
-    return this.k.nurbsSurface({
-      degreeU: s.degree[0], degreeV: s.degree[1], poles: s.net.map((r) => r.map(vec)), ...(s.weights && { weights: s.weights }),
-      knotsU: u.knots, knotsV: v.knots, multiplicitiesU: u.mults, multiplicitiesV: v.mults,
+    return s.knots
+      ? [own(s.knots[0]), own(s.knots[1])] as const
+      : [knots(s.net.length, s.degree[0]), knots(s.net[0]!.length, s.degree[1])] as const;
+  }
+
+  /** A surface's sharpest crease: between its faces, at a point on a rail revolve's axis, or at a kink inside a net. */
+  sharpest(surface: Surface): Crease {
+    const k = this.k, shape = this.surfaceShape(surface);
+    let worst: Crease = { angle: 0, at: [0, 0, 0] };
+    const meet = (a: Vec3, b: Vec3, at: Vec3) => {
+      const angle = Math.atan2(Math.hypot(...cross(a, b)), dot(a, b)) / DEG;
+      if (angle > worst.angle) worst = { angle, at };
+    };
+    if (surface instanceof RailRevolveSurface) {
+      for (const tip of this.railSheet(surface).tips) if (tip.angle > worst.angle) worst = tip;
+      const edges = new Map<number, { e: ShapeHandle; faces: ShapeHandle[] }>();
+      for (const f of this.faces(shape)) {
+        for (const e of k.getSubShapes(f, "edge")) {
+          const h = this.hash(e), known = edges.get(h);
+          if (known) known.faces.push(f);
+          else edges.set(h, { e, faces: [f] });
+        }
+      }
+      for (const { e, faces: [a, b] } of edges.values()) {
+        if (a === undefined || b === undefined || k.curveLength(e) < 1e-7) continue;
+        const { first, last } = k.curveParameters(e);
+        for (let i = 0; i < 8; i++) {
+          const at = tuple(k.curvePointAtParam(e, first + ((last - first) * (i + 0.5)) / 8));
+          meet(this.normalAt(a, at), this.normalAt(b, at), at);
+        }
+      }
+      // A rail in one piece makes faces that meet themselves at a seam.
+      for (const f of this.faces(shape)) {
+        if (k.surfaceType(f) === "plane") continue;
+        const { uMin, uMax, vMin, vMax } = k.uvBounds(f);
+        for (let i = 0; i < 8; i++) {
+          const v = vMin + ((vMax - vMin) * (i + 0.5)) / 8;
+          const [p, q] = [uMin, uMax].map((u) => tuple(k.pointOnSurface(f, u, v))) as [Vec3, Vec3];
+          if (Math.hypot(...add(p, scale(q, -1))) < 1e-6) meet(tuple(k.surfaceNormal(f, uMin, v)), tuple(k.surfaceNormal(f, uMax, v)), p);
+        }
+      }
+      return worst;
+    }
+    const s = this.netOf(surface), counts = [s.net.length, s.net[0]!.length];
+    this.netKnots(s).forEach(({ knots, mults }, d) => {
+      const n = 4 * counts[1 - d]!;
+      for (let i = 1; i < knots.length - 1; i++) {
+        // Only a knot repeated as often as the degree can hold a kink.
+        if (mults[i]! < s.degree[d]!) continue;
+        for (let j = 0; j < n; j++) {
+          const uv = (t: number): [number, number] => (d === 0 ? [t, (j + 0.5) / n] : [(j + 0.5) / n, t]);
+          const [a, b] = [-1e-6, 1e-6].map((x) => tuple(k.surfaceNormal(shape, ...uv(knots[i]! + x)))) as [Vec3, Vec3];
+          meet(a, b, tuple(k.pointOnSurface(shape, ...uv(knots[i]!))));
+        }
+      }
     });
+    return worst;
   }
 
   /** Thickening has no history, so faces are named by where they lie: the surface, the far skin, and a wall per net edge. */
   thicken(n: Solid, s: Surface, thickness: number): Evaluated {
-    const k = this.k, f = this.surfaceFace(s);
+    const k = this.k, f = this.surfaceShape(s);
+    // Past a crease the offset faces part or cross, which the kernel fills or trims only sometimes.
+    const crease = this.sharpest(s);
+    if (crease.angle > SMOOTH) {
+      throw new CadError("BAD_SURFACE", `the surface is not smooth: it bends ${Math.round(crease.angle * 100) / 100} degrees at [${crease.at.map(round).join(", ")}]`, n.src,
+        s instanceof RailRevolveSurface
+          ? "thicken needs a smooth surface. round() the corners of the section and the rail, keep splines tangent to their neighbors, and end a section on the axis square to it, such as with a spline whose end is [-1, 0]."
+          : "thicken needs a smooth surface. Use degree 2 or more where the net bends.");
+    }
     let shape: ShapeHandle;
     try {
       shape = k.thicken(f, thickness, 1e-6);
     } catch {
       shape = f;
     }
-    this.sound(n, shape, "The thickness may be more than the surface's tightest bend, against the normal for a negative thickness. Use a smaller thickness or a smoother net.");
+    this.sound(n, shape, "The thickness may be more than the surface's tightest bend, against the normal for a negative thickness. Use a smaller thickness or a gentler surface.");
+    if (s instanceof RailRevolveSurface) return this.withoutOffsets(n, this.tagSheet(n, shape, s, thickness));
     const at = (u: number, v: number) => k.makeVertex(...tuple(k.pointOnSurface(f, u, v)));
     const walls: Array<[string, ShapeHandle]> = [["u0", at(0, 0.5)], ["u1", at(1, 0.5)], ["v0", at(0.5, 0)], ["v1", at(0.5, 1)]];
     const own = thickness > 0 ? "bottom" : "top", far = thickness > 0 ? "top" : "bottom";
@@ -1079,16 +1282,96 @@ class Evaluator {
       else name = walls.reduce((a, b) => (k.distanceBetween(face, b[1]) < k.distanceBetween(face, a[1]) ? b : a))[0];
       tags.set(this.hash(face), { name: `${n.name}.${name}`, node: n });
     }
+    return this.withoutOffsets(n, { shape, tags });
+  }
+
+  /**
+   * The same solid with its offset faces as NURBS, because the kernel mismeasures an offset of a spline with many
+   * spans, by a quarter of the volume or more. The kernel fits them, and turns planes into NURBS too, so those are
+   * made again as planes on the same edges.
+   */
+  withoutOffsets(n: Solid, e: Evaluated): Evaluated {
+    const k = this.k, before = this.faces(e.shape);
+    if (before.every((f) => k.surfaceType(f) !== "offset")) return e;
+    const after = this.faces(k.generalTransform(e.shape, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]));
+    if (before.length !== after.length) throw new Error(`the converted solid has ${after.length} faces, not ${before.length}`);
+    const faces = after.map((f, i) => {
+      if (k.surfaceType(before[i]!) !== "plane") return f;
+      const outer = k.outerWire(f), holes = k.getSubShapes(f, "wire").filter((w) => !k.isSame(w, outer));
+      const flat = k.makeFaceOnSurface(before[i]!, outer);
+      return holes.length ? k.addHolesInFace(flat, holes) : flat;
+    });
+    const sewn = k.sewAndSolidify(faces, 1e-6);
+    let shape = k.getVolume(sewn) < 0 ? k.makeSolid(k.reverseShape(k.getSubShapes(sewn, "shell")[0]!)) : sewn;
+    // Converting can leave the edge of no length at a dome's top invalid.
+    if (!k.isValid(shape)) shape = k.fixShape(shape);
+    this.sound(n, shape, "The kernel could not turn the far side into NURBS. Use a smaller thickness or a gentler surface.");
+    // Sewing can reorder the faces, so each is found by a point inside it.
+    const tags = new Map<number, Tag>();
+    for (const f of this.faces(shape)) {
+      const at = k.makeVertex(...this.pointOn(f));
+      const from = before.reduce((a, b) => (k.distanceBetween(b, at) < k.distanceBetween(a, at) ? b : a));
+      tags.set(this.hash(f), e.tags.get(this.hash(from))!);
+    }
+    return { shape, tags };
+  }
+
+  /**
+   * Names a thickened rail revolve. Its own faces are still in the solid; a wall shares an edge with one of them, and
+   * any other face is on the far side, over the section segment nearest it.
+   */
+  tagSheet(n: Solid, shape: ShapeHandle, s: RailRevolveSurface, thickness: number): Evaluated {
+    const k = this.k, sheet = this.railSheet(s), { curve } = s.section;
+    const own = thickness > 0 ? "bottom" : "top", far = thickness > 0 ? "top" : "bottom";
+    const mine = this.faces(sheet.shape);
+    const edgesOf = (f: ShapeHandle) => k.getSubShapes(f, "edge").filter((e) => k.curveLength(e) > 1e-7);
+    const edges = new Set(mine.flatMap(edgesOf).map((e) => this.hash(e)));
+    const skin = (side: string, seg: number) => {
+      const name = curve[seg]!.name;
+      return name !== undefined ? `${side}.${name}` : curve.length > 1 ? `${side}[${seg}]` : side;
+    };
+    const tags = new Map<number, Tag>();
+    for (const face of this.faces(shape)) {
+      const h = this.hash(face), seg = sheet.segOf.get(h);
+      const shared = edgesOf(face).find((e) => edges.has(this.hash(e)));
+      let name: string;
+      if (seg !== undefined) name = skin(own, seg);
+      else if (shared !== undefined) {
+        const { first, last } = k.curveParameters(shared);
+        const at = k.makeVertex(...tuple(k.curvePointAtParam(shared, (first + last) / 2)));
+        name = k.distanceBetween(sheet.start, at) < k.distanceBetween(sheet.end, at) ? "start" : "end";
+      } else {
+        const at = k.makeVertex(...this.pointOn(face));
+        const near = mine.reduce((a, b) => (k.distanceBetween(b, at) < k.distanceBetween(a, at) ? b : a));
+        name = skin(far, sheet.segOf.get(this.hash(near))!);
+      }
+      tags.set(h, { name: `${n.name}.${name}`, node: n });
+    }
     return { shape, tags };
   }
 
   /** Cuts away the prism of the surface swept along its mean normal, to the far side of the solid. */
   split(n: Solid, host: Evaluated, s: Surface, keep: "below" | "above"): Evaluated {
-    const k = this.k, f = this.surfaceFace(s);
+    const k = this.k, f = this.surfaceShape(s);
     const solid = this.singleSolid(n, host);
     let normal: Vec3 = [0, 0, 0];
-    for (let i = 0; i <= 4; i++) for (let j = 0; j <= 4; j++) normal = add(normal, tuple(k.surfaceNormal(f, i / 4, j / 4)));
-    if (Math.hypot(...normal) < 1e-9) throw new CadError("BAD_SURFACE", "the surface has no mean normal", n.src, "A surface that folds back on itself cannot split; use a flatter net.");
+    if (s instanceof RailRevolveSurface) {
+      const faces = this.faces(f).map((x) => this.triangles(x).map((t) => t.area));
+      const area = faces.flat().reduce((t, a) => t + Math.hypot(...a), 0);
+      normal = faces.flat().reduce(add, normal);
+      // Every face must rise along the mean normal, or a line along it misses the face or crosses the surface twice.
+      const across = (a: Vec3) => dot(a, normal) / Math.hypot(...normal) / Math.hypot(...a);
+      if (Math.hypot(...normal) < 1e-6 * area || faces.some((x) => {
+        const each = x.filter((a) => Math.hypot(...a) > 1e-9 * area).map(across);
+        return Math.min(...each) < -1e-6 || Math.max(...each) < 1e-6;
+      })) {
+        throw new CadError("BAD_SURFACE", "a line along the surface's mean normal does not cross it once", n.src,
+          "Split with a dome that only rises toward the axis: no tube, upright wall, or overhang. Otherwise cut with a railRevolve solid.");
+      }
+    } else {
+      for (let i = 0; i <= 4; i++) for (let j = 0; j <= 4; j++) normal = add(normal, tuple(k.surfaceNormal(f, i / 4, j / 4)));
+      if (Math.hypot(...normal) < 1e-9) throw new CadError("BAD_SURFACE", "the surface has no mean normal", n.src, "A surface that folds back on itself cannot split; use a flatter net.");
+    }
     normal = norm(normal);
     const reach = [solid, f].map((x) => k.getBoundingBox(x)).reduce((d, b) => d + Math.hypot(b.xmax - b.xmin, b.ymax - b.ymin, b.zmax - b.zmin), 0);
     const dir = scale(normal, keep === "below" ? 2 * reach : -2 * reach);
@@ -1606,7 +1889,7 @@ class Evaluator {
     });
   }
 
-  face(n: Solid, p: Profile, edges: ShapeHandle[]) {
+  face(n: Where, p: Profile, edges: ShapeHandle[]) {
     const k = this.k;
     let wire = k.makeWire(edges);
     for (const distance of p.offsets ?? []) {
@@ -2045,6 +2328,12 @@ function placeMesh(m: MeshData, mat: Mat, path: string): MeshData {
         center: at(e.center, 1), axis: at(e.axis, 0), x: at(e.x, 0),
       })),
     }),
+    ...(m.sheets && {
+      sheets: m.sheets.map((s) => ({
+        ...s, positions: move(s.positions, 1), normals: move(s.normals, 0),
+        edges: s.edges.map((e) => [...move(new Float32Array(e), 1)].map(round)),
+      })),
+    }),
   };
 }
 
@@ -2060,7 +2349,7 @@ function faceGeomOf(k: OcctKernel, f: ShapeHandle): FaceGeom {
   return { kind: s.kind };
 }
 /** Each edge once, skipping seams, which bound only one face, and degenerate edges; neither draws anything. */
-function edgesOf(k: OcctKernel, solid: ShapeHandle): EdgeGeom[] {
+function edgesOf(k: OcctKernel, solid: ShapeHandle, open = false): EdgeGeom[] {
   const facesOf = new Map<number, Set<number>>();
   k.getSubShapes(solid, "face").forEach((f, i) => {
     for (const e of k.getSubShapes(f, "edge")) {
@@ -2072,7 +2361,7 @@ function edgesOf(k: OcctKernel, solid: ShapeHandle): EdgeGeom[] {
   const done = new Set<number>();
   for (const e of k.getSubShapes(solid, "edge")) {
     const h = k.hashCode(e, HASH_BOUND);
-    if (done.has(h) || (facesOf.get(h)?.size ?? 0) < 2) continue;
+    if (done.has(h) || (!open && (facesOf.get(h)?.size ?? 0) < 2)) continue;
     done.add(h);
     const length = k.curveLength(e);
     if (length < 1e-7) continue;
@@ -2178,23 +2467,33 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
   const found = new Map<Surface, string | undefined>(Object.entries(inst.surfaces ?? {}).map(([name, f]) => [f, name]));
   for (const n of visit) if (n.args.surface instanceof Surface && !found.has(n.args.surface)) found.set(n.args.surface, undefined);
   let unnamed = 0;
-  const surfaces: SurfaceInfo[] = [...found].map(([f, key]) => {
+  const sheets: SheetMesh[] = [];
+  const surfaces: SurfaceInfo[] = [...found].map(([f, key], i) => {
+    const info = { name: f.name ?? key ?? `surface${++unnamed}`, src: f.src, shown: key !== undefined };
+    if (f instanceof RailRevolveSurface) {
+      if (info.shown) {
+        const sheet = ev.surfaceShape(f), { positions, normals, indices } = toMesh(k, sheet, "", () => -1);
+        sheets.push({ surface: i, positions, normals, indices, edges: edgesOf(k, sheet, true).map((e) => e.points) });
+      }
+      return info;
+    }
     const { net, degree, weights, knots } = ev.netOf(f);
     return {
-      name: f.name ?? key ?? `surface${++unnamed}`, src: f.src, net, degree, ...(weights && { weights }), ...(knots && { knots }),
-      shown: key !== undefined, editable: f instanceof NetSurface ? editableNet(f) : net.map((r) => r.map(() => false)),
+      ...info, net, degree, ...(weights && { weights }), ...(knots && { knots }),
+      editable: f instanceof NetSurface ? editableNet(f) : net.map((r) => r.map(() => false)),
     };
   });
 
   return {
     part: {
       path: "", type: inst.typeName, params: inst.params, src: inst.src,
-      volume: round(k.getVolume(shape)), bbox: bboxOf(k, shape, surfaces), faces, steps, bodies, surfaces,
+      volume: round(k.getVolume(shape)), bbox: bboxOf(k, shape, surfaces, sheets), faces, steps, bodies, surfaces,
     },
     mesh: {
       ...toMesh(k, shape, "", (h) => faceIndex.get(h) ?? -1),
       faceGeom: ev.faces(shape).map((f) => faceGeomOf(k, f)),
       edges: edgesOf(k, shape),
+      ...(sheets.length && { sheets }),
     },
     ...(withSteps && { steps: stepMeshes }),
     shape,
@@ -2202,7 +2501,7 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
 }
 
 /** A part's surfaces placed with it: a control net moves with its surface. */
-const placedSurfaces = (p: PartResult, mat: Mat) => (p.surfaces ?? []).map((f) => ({ ...f, net: f.net.map((r) => r.map((q) => apply(mat, q))) }));
+const placedSurfaces = (p: PartResult, mat: Mat) => (p.surfaces ?? []).map((f) => ({ ...f, ...(f.net && { net: f.net.map((r) => r.map((q) => apply(mat, q))) }) }));
 
 /** Which points of a surface's net are numbers in its call, read from its source file as it is now. */
 function editableNet(f: NetSurface): boolean[][] {
@@ -2335,7 +2634,7 @@ export async function build(
       faces: b.part.faces.map((f) => ({ ...f, center: apply(mat, f.center).map(round) as Vec3 })),
       // A control net moves with its surface.
       surfaces: placedSurfaces(b.part, mat),
-      bbox: bboxOf(k, shape, placedSurfaces(b.part, mat)),
+      bbox: bboxOf(k, shape, placedSurfaces(b.part, mat), meshes.at(-1)!.sheets),
     });
   }
 
@@ -2354,8 +2653,8 @@ export async function build(
 function round(v: number) {
   return Math.round(v * 1e6) / 1e6;
 }
-/** The shape's box, grown to hold the nets of shown surfaces, which hold their surfaces. */
-function bboxOf(k: OcctKernel, s: ShapeHandle, surfaces: SurfaceInfo[] = []): Bbox {
+/** The shape's box, grown to hold the nets of shown surfaces, which hold their surfaces, and the meshes of those with no net. */
+function bboxOf(k: OcctKernel, s: ShapeHandle, surfaces: SurfaceInfo[] = [], sheets: SheetMesh[] = []): Bbox {
   const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
   const grow = (p: number[]) => p.forEach((v, i) => ((lo[i] = Math.min(lo[i]!, v)), (hi[i] = Math.max(hi[i]!, v))));
   if (k.getSubShapes(s, "face").length) {
@@ -2363,7 +2662,8 @@ function bboxOf(k: OcctKernel, s: ShapeHandle, surfaces: SurfaceInfo[] = []): Bb
     grow([b.xmin, b.ymin, b.zmin]);
     grow([b.xmax, b.ymax, b.zmax]);
   }
-  for (const f of surfaces) if (f.shown) f.net.flat().forEach(grow);
+  for (const f of surfaces) if (f.shown) f.net?.flat().forEach(grow);
+  for (const { positions: p } of sheets) for (let i = 0; i < p.length; i += 3) grow([p[i]!, p[i + 1]!, p[i + 2]!]);
   if (lo[0] === Infinity) lo.fill(0), hi.fill(0);
   const min = lo.map(round) as Vec3, max = hi.map(round) as Vec3;
   return { min, max, size: [round(max[0] - min[0]), round(max[1] - min[1]), round(max[2] - min[2])] };

@@ -263,6 +263,7 @@ function encodeMesh(m: MeshData) {
     path: m.path, faceGroups: m.faceGroups,
     positions: encode(m.positions), normals: encode(m.normals), indices: encode(m.indices),
     faceGeom: m.faceGeom, edges: m.edges,
+    sheets: m.sheets?.map((s) => ({ ...s, positions: encode(s.positions), normals: encode(s.normals), indices: encode(s.indices) })),
   };
 }
 function decodeMesh(m: EncodedMesh): MeshData {
@@ -270,10 +271,13 @@ function decodeMesh(m: EncodedMesh): MeshData {
     const b = Buffer.from(s, "base64");
     return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
   };
+  const arrays = (s: { positions: string; normals: string; indices: string }) => ({
+    positions: new Float32Array(bytes(s.positions)), normals: new Float32Array(bytes(s.normals)), indices: new Uint32Array(bytes(s.indices)),
+  });
   return {
-    path: m.path, faceGroups: m.faceGroups,
-    positions: new Float32Array(bytes(m.positions)), normals: new Float32Array(bytes(m.normals)), indices: new Uint32Array(bytes(m.indices)),
+    path: m.path, faceGroups: m.faceGroups, ...arrays(m),
     faceGeom: m.faceGeom, edges: m.edges,
+    ...(m.sheets && { sheets: m.sheets.map((s) => ({ ...s, ...arrays(s) })) }),
   };
 }
 

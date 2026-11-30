@@ -47,7 +47,7 @@
 - STEP files are tracked in git, because `diff` builds revisions from git; saving one in the project rebuilds
 - a STEP file is also an entry: every command and the app open it directly as one part named after the file, with no ports and no TypeScript source
 - profiles: `polygon rect circle roundedRect path closedSpline offset`
-- `path(start)` builds a closed outline: `line(to) arc(center, to, ccw) forward(length) tangentArc(to) spline(through, { start, end }) tangentSpline(through, end) round(r) named(name) close()`
+- `path(start)` builds a closed outline: `line(to) arc(center, to, ccw) forward(length) tangentArc(to) spline(through, { start, end }) tangentSpline(through, end) round(r) named(name) close()`; `open()` in place of `close()` ends it as an open curve, only for making surfaces
 - a spline passes through its points as one curve; an end with no given tangent takes the direction of a parabola through the nearest three points, and a spline to one point needs both tangents
 - a spline is a cubic with chord-length knots, as OCCT builds it, but vibe-cad scales each end tangent from the points at that end; OCCT scales the end tangent from the first points, which bulges the end
 - `round` cannot touch a spline; put a line or arc between them
@@ -76,13 +76,20 @@
 - `surface(net, { degree, weights })` is a freeform NURBS surface from a grid of control points, `net[i][j]` with i along u and j along v; it passes through the four corners and is pulled toward the other points, harder with a larger weight; degree is per direction, default cubic or less, and knots are uniform; the normal is u cross v
 - `surface.named(name)` names it; the name is not part of a feature's key
 - a surface is a value, not a solid: `thicken(surface, thickness)` makes it a solid along the normal, or against it when negative, with faces `top` on the normal's side, `bottom`, and a wall per net edge, `u0 u1 v0 v1`; one thicker than the surface's tightest bend is `BAD_SHAPE`
+- the far side of a thickened surface is fitted as NURBS, within about 0.00001 mm where it was measured, and planes stay planes; the kernel's own offset faces give wrong volumes where the surface has many spans
+- `thicken` takes only a surface that is tangent-continuous to 0.1 degree, and curvature need not match; one with a crease is `BAD_SURFACE`, with its angle and place: between faces, at a kink in a degree 1 net, or at the tip where a section reaches the axis at a slope; showing a surface and `split` allow creases
+- a crease within 0.1 degree is kept, not smoothed, and parts or overlaps the far side by about the thickness times the angle in radians, 0.0035 mm at 2 mm; the kernel can still fail on one, which is `BAD_SHAPE`
 - `multiSection([a, b, ...], { guides })` is a surface through two or more open section curves in order, following the guides; a curve is a `spine` or `onEdge(solid, edges, { tangent })`, the solid's selected edges as one chain; u runs along the sections and v from the first to the last
 - every guide crosses every section, within 0.05 mm, and is bent to meet it exactly; the outer two of several guides trim the sections; a closed edge needs two, and the part used leaves out the widest gap between them; of several chains, the one nearest the guides is used
 - `tangent` names the solid's faces along the first or last section, one beside each edge; the surface leaves them in their tangent plane, and its normal agrees with theirs, the first section's if both have one; a guide that ends there with a spline takes its direction from the face, and any other guide must leave within 1 degree of it
 - sections and guides are smooth to 1 degree, and each is used only between its crossings, so a corner past them is allowed; sections do not touch
 - the surface is a bicubic net fitted within 0.0001 mm of the exact blend and 0.02 degrees of tangent where it is checked, at and between its interpolation sites, with the net's own knots; its points cannot be dragged; curves that do not fit these rules are `BAD_SURFACE`
+- `railRevolveSurface(section, rail, on)` is `railRevolve` with an open section, and makes a surface; tools that make a surface are separate from those that make a solid, so the result's type never depends on whether an outline is closed
+- it follows the same rules, and may reach the axis only at its ends; its normal is on the right of the section's direction of travel, so a section drawn upward has it facing out; a section and rail that do not make one connected shell are `BAD_SURFACE`
+- it is a shell, not one net: each rail curve and section curve make a face, so a spline makes one however many points it has, and a `closedSpline` rail makes one all the way around; an arc over a quarter turn is cut, exactly, because the kernel cannot thicken a full circle as one face; a flat piece makes one plane
+- thickened, its skins are `top` and `bottom`, followed by the section segment when it has a name, `top.rim`, or there are several, `top[0]`; plain `top` names them all; its walls are `start` and `end`, by the section's ends, and an end on the axis has none
 - thickening makes walls square to the surface, so to join a thickened surface to the solid it leaves, the solid's wall there must be square to its face too, or run under the new wall; a wedge between them leaves the bodies touching only along an edge; a union with faces from a `multiSection` treats gaps up to 0.001 mm as touching
-- `solid.split(surface, { keep })` trims the solid, keeping the side against the normal, or along it with `keep: "above"`; it cuts the surface swept along its mean normal, so the surface must reach past the solid and every line along that normal must cross it once; the new face takes the feature's name; a surface that falls short, misses the solid, or removes all of it is `BAD_SURFACE`
+- `solid.split(surface, { keep })` trims the solid, keeping the side against the normal, or along it with `keep: "above"`; it cuts the surface swept along its mean normal, so the surface must reach past the solid and every line along that normal must cross it once; the new face takes the feature's name; a surface that falls short, misses the solid, or removes all of it is `BAD_SURFACE`, and so is a `railRevolveSurface` with an overhang or a face along its mean normal, such as a tube or an upright wall
 - `round(r)` rounds the corner at the current point, against lines or arcs; to round the start, end on it with an explicit `line(start)`
 - bad geometry stops at the call: an arc end off its circle, a round that does not fit or has no corner
 - `outerTangent(c1, r1, c2, r2, side)` gives the touch points of a line tangent to two circles
@@ -267,9 +274,9 @@
 
 ## editing surfaces
 
-- `model.json` lists each part's `surfaces`: those it gives, `shown`, then those its features use, each with its name, source, net, degree, weights, and `editable`, per point whether its three numbers are written as numbers in the `surface(...)` call; a surface with no name of its own takes its key in `surfaces`, else `surface<n>`
-- the app draws a shown surface as a two-sided sheet, evaluated in `viewer/nurbs.js` the way the kernel builds it; `render` draws it too, untagged
-- a surface is a row under its part in the model tree; clicking the row, or a sheet, opens its control net, drawn over the model, and shows its source; clicking again or `Esc` closes it
+- `model.json` lists each part's `surfaces`: those it gives, `shown`, then those its features use, each with its name and source, and, unless it is a `railRevolveSurface`, its net, degree, weights, and `editable`, per point whether its three numbers are written as numbers in the `surface(...)` call; a surface with no name of its own takes its key in `surfaces`, else `surface<n>`
+- the app draws a shown surface as a two-sided sheet, evaluated in `viewer/nurbs.js` the way the kernel builds it; one with no net is drawn from its kernel mesh, in its part's `sheets` in `meshes.json`, with its faces' edges; `render` draws both, untagged
+- a surface is a row under its part in the model tree; clicking the row, or a sheet, opens its control net, drawn over the model, and shows its source; clicking again or `Esc` closes it; one with no net only shows its source
 - a point the app can move is accent, a computed one grey; a point moves only in a part file's own view, not in an assembly
 - dragging a point moves it in the plane facing the camera, to 0.01; the surface follows live, a sheet in place and a used surface as a faint preview, and on release the server rewrites that point's numbers in the source, and the save rebuilds like any edit
 - Cmd/Ctrl+Z writes back the point's last value; a write that cannot land, because the net is not a literal or the file changed, shows in the banner and the point returns
@@ -363,3 +370,4 @@
 - 2026-11-29: add control-net NURBS `surface`, `thicken` and `split`
 - 2026-11-29: parts show the surfaces they give as sheets; drag a surface's control points in the app, written back to the source
 - 2026-11-30: add `multiSection` surfaces with guides and tangent faces, and `onEdge`; a union that loses an input is `BAD_SHAPE`
+- 2026-11-30: add `railRevolveSurface`, a surface of several faces, and `path().open()`; surface tools are separate from solid ones; `thicken` takes only smooth surfaces; its far side is fitted as NURBS, so volumes are right

@@ -77,6 +77,12 @@ export interface Profile {
   offsets?: number[];
 }
 
+/** An open 2D curve in its sketch plane's x and y, for making surfaces. Its segments run on from `start`. */
+export interface OpenProfile {
+  start: Pt;
+  curve: Segment[];
+}
+
 /** A smooth closed outline through the points, with no seam. Its wall is "side". */
 export function closedSpline(points: Pt[]): Profile {
   if (points.length < 3) throw new Error(`closedSpline: needs at least 3 points, got ${points.length}`);
@@ -224,7 +230,7 @@ function unit(v: Pt, where: string): Pt {
   return [v[0] / l, v[1] / l];
 }
 
-/** Builds a closed outline from lines, arcs and splines. Each step continues from the last point. */
+/** Builds a closed outline, or an open curve, from lines, arcs and splines. Each step continues from the last point. */
 export class Path {
   readonly #start: Pt;
   readonly #segs: PathSeg[] = [];
@@ -330,6 +336,13 @@ export class Path {
     if (this.#segs.length === 0) throw new Error("path: close needs a segment before it");
     if (dist(this.#at, this.#start) >= TOL) this.line(this.#start);
     return { segments: resolveRounds(this.#segs, this.#rounds) };
+  }
+  /** Ends the path here as an open curve, for making a surface. */
+  open(): OpenProfile {
+    if (this.#segs.length === 0) throw new Error("path: open needs a segment before it");
+    if (dist(this.#at, this.#start) < TOL) throw new Error(`path: an open path cannot end where it starts, at [${this.#start}]; use close()`);
+    if (this.#rounds.has(this.#segs.length)) throw new Error(`path: no corner to round at [${this.#at}], the end of an open path`);
+    return { start: this.#start, curve: resolveRounds(this.#segs, this.#rounds) };
   }
 }
 
@@ -767,7 +780,40 @@ export function multiSection(sections: Array<Spine | EdgeRef>, opts: { guides?: 
   }
   return new MultiSection(sections, guides, callerSrc());
 }
-/** Thickens a surface into a solid along its normal, or against it when negative. Faces: top on the normal's side, bottom, and the edges u0 u1 v0 v1. */
+/** A surface of one or more faces, turned around a rail. Resolved when the model builds. */
+export class RailRevolveSurface extends Surface {
+  readonly section: OpenProfile;
+  readonly rail: Profile;
+  readonly on?: Plane | FaceRef;
+  constructor(section: OpenProfile, rail: Profile, on: Plane | FaceRef | undefined, src: Src, name?: string) {
+    super(src, name);
+    this.section = section;
+    this.rail = rail;
+    if (on) this.on = on;
+  }
+  named(name: string): RailRevolveSurface {
+    return new RailRevolveSurface(this.section, this.rail, this.on, this.src, name);
+  }
+  override get inputs(): Solid[] {
+    return refInputs(this.on);
+  }
+  toJSON() {
+    return { section: this.section, rail: this.rail, on: this.on };
+  }
+}
+/**
+ * Turns an open section, from path().open(), all the way around a rail into a surface, by railRevolve's rules. The
+ * normal is on the right of the section's direction of travel, so a section drawn upward has it facing out.
+ */
+export function railRevolveSurface(section: OpenProfile, rail: Profile, on?: Plane | FaceRef): RailRevolveSurface {
+  if (!Array.isArray(section?.curve)) throw new Error("railRevolveSurface: the section must be open; end its path with open(), or use railRevolve for a solid");
+  return new RailRevolveSurface(section, rail, on, callerSrc());
+}
+/**
+ * Thickens a smooth surface, with no creases, into a solid along its normal, or against it when negative. Faces: top on the normal's side, bottom,
+ * and the edges u0 u1 v0 v1. For a railRevolveSurface, top and bottom are followed by the section segment's name or
+ * index, such as top.rim or top[0], when it has more than one segment or a name, and the walls are start and end.
+ */
 export function thicken(surface: Surface, thickness: number): Solid {
   if (!Number.isFinite(thickness) || thickness === 0) throw new Error(`thicken: thickness must be a non-zero number, got ${thickness}`);
   return new Solid("thicken", { surface, thickness }, surface.inputs);

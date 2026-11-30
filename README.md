@@ -43,6 +43,7 @@ const skin = surface([[[-10, -10, 6], [-10, 10, 6]], [[0, -10, 12], [0, 10, 12]]
 const lid = thicken(skin, 2).named("lid");
 const flap = multiSection([onEdge(base, edges.between("base.top", "base.right"), { tangent: "base.top" }), spine([35, -8, 0]).line([35, 8, 0])]);
 const roof = box(16, 16, 10).split(skin).named("roof");
+const cap = thicken(railRevolveSurface(path([30, 0]).spline([[24, 12], [0, 20]], { start: [0, 1], end: [-1, 0] }).open(), circle(30)), 2).named("cap");
 ```
 
 Standard and shared parts come from libraries, folders of instances: `import bolt from "lib:std/bolt-m3x8"`. Factories that make them come from factory folders: `import { bearing } from "factory:std"`. Add your own as folders in the project's `libs/` or `factories/`, or in `~/.vibecad/`.
