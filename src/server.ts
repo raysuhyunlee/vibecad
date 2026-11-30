@@ -10,6 +10,7 @@ import { saveAgent, saveModel } from "./config.ts";
 import type { FaceInfo, Model } from "./eval.ts";
 import { buildDir, ensureDir, isFresh } from "./fs.ts";
 import { STEP_FILE } from "./lang.ts";
+import { movePoint } from "./net.ts";
 import { loadVoice, transcribe, voiceReady } from "./voice.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -645,6 +646,20 @@ export async function serve(o: {
         writeFileSync(`${PHOTOS}/${name}.jpg`, Buffer.from(b.image.slice(23), "base64"));
         writeFileSync(photoJson(name), JSON.stringify({ image: `${name}.jpg`, size, entry, dims: [] } satisfies Photo, null, 2) + "\n");
         return json(res, { name });
+      }
+      if (path === "/surface/point") {
+        // The app moves one control point by rewriting its numbers in the source; the save rebuilds as any edit does.
+        const b = JSON.parse(await readBody(req));
+        const target = projectFile(b.file, (p) => p.endsWith(".ts"));
+        const p = Array.isArray(b.point) ? b.point.map(Number) : [];
+        if (!target) return json(res, { error: "That source file is not in the project." }, 404);
+        if (p.length !== 3 || !p.every(Number.isFinite)) return json(res, { error: "A point needs three numbers" }, 400);
+        try {
+          writeFileSync(target, movePoint(readFileSync(target, "utf8"), Number(b.line), Number(b.col), Number(b.i), Number(b.j), p));
+        } catch (e) {
+          return json(res, { error: e instanceof Error ? e.message : String(e) }, 409);
+        }
+        return json(res, { ok: true });
       }
       if (path === "/photo/delete") {
         const name = JSON.parse(await readBody(req)).name;

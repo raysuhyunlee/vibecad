@@ -31,7 +31,7 @@ const Plate = part("Plate", (p: { hole: number }) => ({
 export default Plate({ hole: 3 });
 ```
 
-Sketch on a named face, sweep along a spine, loft through sections, or wrap a sketch onto a curved face.
+Sketch on a named face, sweep along a spine, loft through sections, wrap a sketch onto a curved face, shape freeform surfaces from a control net, or blend one through section and guide curves, tangent to a face. Click a surface in the model tree and drag its control points; the app writes them back to the source.
 
 ```ts
 const base = box(40, 20, 5).named("base");
@@ -39,6 +39,10 @@ const post = extrude(circle(3), 10, onFace(base, "base.top")).named("post");
 const pipe = sweep(circle(1), spine([0, 0, 0]).line([0, 0, 20]).tangentArc([0, 10, 30])).named("pipe");
 const neck = loft([{ profile: rect(20, 20), on: plane([0, 0, 0]) }, { profile: circle(5), on: plane([0, 0, 30]) }]).named("neck");
 const vent = neck.emboss(roundedRect(6, 3, 1), "neck.side[0]", -2).named("vent");
+const skin = surface([[[-10, -10, 6], [-10, 10, 6]], [[0, -10, 12], [0, 10, 12]], [[10, -10, 6], [10, 10, 6]]]);
+const lid = thicken(skin, 2).named("lid");
+const flap = multiSection([onEdge(base, edges.between("base.top", "base.right"), { tangent: "base.top" }), spine([35, -8, 0]).line([35, 8, 0])]);
+const roof = box(16, 16, 10).split(skin).named("roof");
 ```
 
 Standard and shared parts come from libraries, folders of instances: `import bolt from "lib:std/bolt-m3x8"`. Factories that make them come from factory folders: `import { bearing } from "factory:std"`. Add your own as folders in the project's `libs/` or `factories/`, or in `~/.vibecad/`.

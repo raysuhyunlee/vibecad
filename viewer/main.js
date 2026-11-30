@@ -5,6 +5,7 @@ import { LineGeometry } from "three/addons/lines/LineGeometry.js";
 import { LineMaterial } from "three/addons/lines/LineMaterial.js";
 import { measure } from "./measure.js";
 import { ARROW, layoutDims } from "./dims.js";
+import { sampleSurface } from "./nurbs.js";
 
 const $ = (id) => document.getElementById(id);
 const stage = $("stage"), viewport = $("viewport"), ink = $("ink"), input = $("input");
@@ -49,6 +50,15 @@ const pickedMaterial = new THREE.MeshBasicMaterial({ color: accent, transparent:
 const EDGE_HIGHLIGHT_PX = 3.5;
 const hoverEdgeMaterial = new LineMaterial({ color: accent, linewidth: EDGE_HIGHLIGHT_PX, transparent: true, opacity: 0.6 });
 const pickedEdgeMaterial = new LineMaterial({ color: accent, linewidth: EDGE_HIGHLIGHT_PX });
+// A surface the part gives shows as a two-sided sheet; its net draws over everything while it is open.
+const sheetMaterial = new THREE.MeshStandardMaterial({
+  color: 0x9db3cf, metalness: 0.05, roughness: 0.6, side: THREE.DoubleSide,
+  polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+});
+const sheetPreviewMaterial = new THREE.MeshBasicMaterial({ color: accent, transparent: true, opacity: 0.3, depthWrite: false, side: THREE.DoubleSide });
+const netLineMaterial = new THREE.LineBasicMaterial({ color: accent, transparent: true, opacity: 0.7, depthTest: false });
+const netPointMaterial = new THREE.PointsMaterial({ size: 10, sizeAttenuation: false, vertexColors: true, depthTest: false, transparent: true });
+const NET_PX = 10; // how near the pointer a control point must be to grab it
 const flashMaterial = new THREE.MeshBasicMaterial({ color: accent, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide });
 
 // --- State ------------------------------------------------------------------
@@ -86,6 +96,11 @@ const drafts = new Map(); // name -> { dims, edited, removed }: unsent dims of i
 let view = "model"; // "model" or "images", the image browser
 let lastPhoto = null; // the image to reopen when going back to the images
 let shownEntry = null; // the file the view last showed
+let sheets = []; // { path, surface, group, mesh }: shown surfaces of the model on screen
+let net = null; // the open control net: { key, path, surface, points, editable, group, lines, dots, preview }
+let netKey = null; // which surface's net is open, kept across rebuilds
+let dragging = null; // { i, j, plane, before, moved }
+const netUndo = []; // { src, i, j, point }: moves of control points, newest last
 
 function decode(b64, Type) {
   const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
@@ -146,6 +161,21 @@ async function loadModel() {
     world.add(mesh, edges);
     parts.set(m.path, part);
   }
+  sheets = [];
+  for (const [path, part] of parts) {
+    for (const surface of part.info.surfaces ?? []) {
+      if (!surface.shown) continue;
+      const group = sheetObject(surface, surface.net);
+      bindPose(group, part.matrix);
+      world.add(group);
+      sheets.push({ path, surface, group, mesh: group.children[0] });
+    }
+  }
+  dragging = null;
+  net = null;
+  openNet(netKey);
+  // The open net's numbers may have just been written, so its source shows as it is now.
+  if (net) showSource(net.surface.src);
   applyPose();
   if (selectedPart && !parts.has(selectedPart)) selectedPart = null;
   paintParts();
@@ -274,6 +304,7 @@ function dropOverlay(o) {
 function modelBox() {
   const box = new THREE.Box3();
   for (const p of parts.values()) box.expandByObject(p.mesh);
+  for (const s of sheets) box.expandByObject(s.group);
   return box;
 }
 /** True when two boxes match within 1% of their size. */
@@ -468,6 +499,186 @@ function resize() {
   renderPhoto();
 }
 new ResizeObserver(resize).observe(stage);
+
+// --- Surfaces: sheets and their control nets ------------------------------------
+const surfaceKey = (s) => `${s.src.file}:${s.src.line}:${s.src.col}:${s.name}`;
+/** A sheet over a surface with its four edges, for the net given, which may be one being dragged. */
+function sheetObject(surface, points, material = sheetMaterial) {
+  const { positions, indices, res } = sampleSurface({ ...surface, net: points });
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  g.setIndex(indices);
+  g.computeVertexNormals();
+  const group = new THREE.Group();
+  group.add(new THREE.Mesh(g, material));
+  if (material === sheetMaterial) {
+    const rim = [];
+    const at = (a, b) => rim.push(...positions.subarray((a * res + b) * 3, (a * res + b) * 3 + 3));
+    for (let k = 0; k < res - 1; k++) {
+      at(0, k), at(0, k + 1), at(res - 1, k), at(res - 1, k + 1);
+      at(k, 0), at(k + 1, 0), at(k, res - 1), at(k + 1, res - 1);
+    }
+    const e = new THREE.BufferGeometry();
+    e.setAttribute("position", new THREE.Float32BufferAttribute(rim, 3));
+    group.add(new THREE.LineSegments(e, edgeMaterial));
+  }
+  return group;
+}
+/** Shows the net of the surface with this key, if the model still has it. Only a part file's own surfaces can be moved. */
+function openNet(key) {
+  closeNetObjects();
+  netKey = null;
+  if (!key) return renderDesign();
+  for (const [path, part] of parts) {
+    const surface = (part.info.surfaces ?? []).find((s) => surfaceKey(s) === key);
+    if (!surface) continue;
+    const solo = model.parts.length === 1 && path === "";
+    const group = new THREE.Group();
+    const lines = new THREE.LineSegments(new THREE.BufferGeometry(), netLineMaterial);
+    const dots = new THREE.Points(new THREE.BufferGeometry(), netPointMaterial);
+    lines.renderOrder = dots.renderOrder = 5;
+    group.add(lines, dots);
+    bindPose(group, part.matrix);
+    world.add(group);
+    netKey = key;
+    net = {
+      key, path, surface, group, lines, dots, preview: null,
+      points: surface.net.map((r) => r.map((p) => [...p])),
+      editable: surface.editable.map((r) => r.map((e) => e && solo)),
+    };
+    drawNet();
+    break;
+  }
+  renderDesign();
+}
+function closeNetObjects() {
+  if (!net) return;
+  world.remove(net.group);
+  disposeTree(net.group);
+  net = null;
+}
+function toggleNet(path, surface) {
+  const key = surfaceKey(surface);
+  openNet(netKey === key ? null : key);
+  if (netKey) showSource(surface.src);
+}
+/** Redraws the open net from its points, and the surface it makes. */
+function drawNet() {
+  const { points } = net;
+  const seg = [];
+  points.forEach((r, i) => r.forEach((p, j) => {
+    if (j + 1 < r.length) seg.push(...p, ...r[j + 1]);
+    if (i + 1 < points.length) seg.push(...p, ...points[i + 1][j]);
+  }));
+  net.lines.geometry.setAttribute("position", new THREE.Float32BufferAttribute(seg, 3));
+  const at = [], colors = [];
+  const free = new THREE.Color(accent), locked = new THREE.Color(0x8a8f99), held = new THREE.Color(0xffffff);
+  points.forEach((r, i) => r.forEach((p, j) => {
+    at.push(...p);
+    const c = dragging && dragging.i === i && dragging.j === j ? held : net.editable[i][j] ? free : locked;
+    colors.push(c.r, c.g, c.b);
+  }));
+  net.dots.geometry.setAttribute("position", new THREE.Float32BufferAttribute(at, 3));
+  net.dots.geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+  net.lines.geometry.computeBoundingSphere();
+  net.dots.geometry.computeBoundingSphere();
+}
+/** While a point moves, the surface follows: a shown sheet changes, and a used one shows as a faint preview until the rebuild. */
+function drawNetSurface() {
+  const sheet = sheets.find((s) => surfaceKey(s.surface) === net.key);
+  const target = sheet ? sheet.group : net.group;
+  const old = sheet ? sheet.group.children.splice(0) : net.preview ? [net.preview] : [];
+  for (const o of old) {
+    o.removeFromParent();
+    o.geometry.dispose();
+  }
+  const made = sheetObject(net.surface, net.points, sheet ? sheetMaterial : sheetPreviewMaterial);
+  const children = [...made.children];
+  target.add(...children);
+  if (sheet) sheet.mesh = children[0];
+  else net.preview = children[0];
+}
+/** The open net's point nearest the pointer on screen, within NET_PX. */
+function pickNetPoint(e) {
+  if (!net) return null;
+  const r = stage.getBoundingClientRect();
+  const v = new THREE.Vector3();
+  let best = null;
+  net.points.forEach((row, i) => row.forEach((p, j) => {
+    v.fromArray(p).applyMatrix4(parts.get(net.path).matrix).project(camera);
+    if (Math.abs(v.z) > 1) return;
+    const d = Math.hypot(((v.x + 1) / 2) * r.width - (e.clientX - r.left), ((1 - v.y) / 2) * r.height - (e.clientY - r.top));
+    if (d <= NET_PX && (!best || d < best.d)) best = { i, j, d };
+  }));
+  return best;
+}
+function startDrag(e, hit) {
+  const matrix = parts.get(net.path).matrix;
+  const at = new THREE.Vector3().fromArray(net.points[hit.i][hit.j]).applyMatrix4(matrix);
+  // The point moves in the plane facing the camera; turn the view to move it another way.
+  const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(camera.getWorldDirection(new THREE.Vector3()), at);
+  dragging = { i: hit.i, j: hit.j, plane, before: [...net.points[hit.i][hit.j]], moved: false };
+  controls.enabled = false;
+  canvas.setPointerCapture(e.pointerId);
+  drawNet();
+}
+function moveDrag(e) {
+  raycaster.setFromCamera(ndc(e), camera);
+  const p = raycaster.ray.intersectPlane(dragging.plane, new THREE.Vector3());
+  if (!p) return;
+  p.applyMatrix4(parts.get(net.path).matrix.clone().invert());
+  net.points[dragging.i][dragging.j] = p.toArray().map((v) => Math.round(v * 100) / 100);
+  dragging.moved = true;
+  drawNet();
+  drawNetSurface();
+  const [x, y, z] = net.points[dragging.i][dragging.j];
+  showTip(e, `${net.surface.name} [${dragging.i}][${dragging.j}]  ${x}, ${y}, ${z}`);
+}
+async function endDrag() {
+  const d = dragging;
+  dragging = null;
+  controls.enabled = !drawMode;
+  $("tip").hidden = true;
+  if (!net) return;
+  drawNet();
+  if (!d.moved) return;
+  const point = net.points[d.i][d.j];
+  if (await movePoint(net.surface.src, d.i, d.j, point)) netUndo.push({ key: net.key, src: net.surface.src, i: d.i, j: d.j, point: d.before });
+  else if (net) {
+    net.points[d.i][d.j] = d.before;
+    drawNet();
+    drawNetSurface();
+  }
+}
+/** Writes a point into the source; the save rebuilds the model. */
+async function movePoint(src, i, j, point) {
+  const res = await post("/surface/point", { file: src.file, line: src.line, col: src.col, i, j, point });
+  if (res.ok) return true;
+  const { error } = await res.json().catch(() => ({ error: "The app could not reach its server" }));
+  showBanner({ message: "Could not move the point", hint: error });
+  return false;
+}
+async function undoNetMove() {
+  const last = netUndo.pop();
+  if (!last) return;
+  if (await movePoint(last.src, last.i, last.j, last.point) && net?.key === last.key) {
+    net.points[last.i][last.j] = last.point;
+    drawNet();
+    drawNetSurface();
+  }
+}
+function showTip(e, text) {
+  const tip = $("tip"), r = stage.getBoundingClientRect();
+  tip.textContent = text;
+  tip.hidden = false;
+  tip.style.left = `${e.clientX - r.left + 12}px`;
+  tip.style.top = `${e.clientY - r.top + 12}px`;
+}
+function pickSheet(e) {
+  raycaster.setFromCamera(ndc(e), camera);
+  const hit = raycaster.intersectObjects(sheets.map((s) => s.mesh), false)[0];
+  return hit && sheets.find((s) => s.mesh === hit.object);
+}
 
 // --- Picking ----------------------------------------------------------------
 function ndc(e) {
@@ -702,6 +913,8 @@ let stroke = null;
 const canvas = renderer.domElement;
 canvas.addEventListener("pointerdown", (e) => {
   if (e.button !== 0) return;
+  const point = !drawMode && pickNetPoint(e);
+  if (point && net.editable[point.i][point.j]) return startDrag(e, point);
   down = { x: e.clientX, y: e.clientY };
   if (drawMode) {
     stroke = { points: [], faces: new Map() };
@@ -711,6 +924,15 @@ canvas.addEventListener("pointerdown", (e) => {
 });
 canvas.addEventListener("pointermove", (e) => {
   if (stroke) return extendStroke(e);
+  if (dragging) return moveDrag(e);
+  const point = !e.buttons && !drawMode && pickNetPoint(e);
+  canvas.style.cursor = point && net.editable[point.i][point.j] ? "grab" : "";
+  if (point) {
+    hover(null);
+    const name = `${net.surface.name} [${point.i}][${point.j}]`;
+    return showTip(e, net.editable[point.i][point.j] ? `${name}  ${net.points[point.i][point.j].join(", ")}`
+      : model.parts.length > 1 ? `${name}: open the part's file to move it` : `${name} is computed in code`);
+  }
   if (!e.buttons) hover(e);
   else hover(null);
 });
@@ -727,6 +949,7 @@ stage.addEventListener("wheel", (e) => {
   controls._pan(-e.deltaX, -e.deltaY);
 }, { capture: true, passive: false });
 canvas.addEventListener("pointerup", (e) => {
+  if (dragging) return endDrag();
   if (!down) return;
   const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
   down = null;
@@ -746,6 +969,9 @@ canvas.addEventListener("pointerup", (e) => {
   }
   if (moved > CLICK_SLOP) return;
   const hit = pickAny(e);
+  // A sheet is no face to measure: clicking it opens its net.
+  const sheet = !hit && pickSheet(e);
+  if (sheet) return toggleNet(sheet.path, sheet.surface);
   toggleMeasure(hit);
   // Empty space also clears the tree selection.
   if (!hit && (selectedPart !== null || previewStep !== null)) {
@@ -1125,7 +1351,7 @@ function partRows() {
     b.onpointerenter = () => setHoveredPart(p.path);
     b.onpointerleave = () => setHoveredPart(null);
     out.push(withPlay(b, p.path, "", p.steps.map((s) => s.id), p.type, depth));
-    if (open) out.push(...bodyRows(p, depth + 1));
+    if (open) out.push(...bodyRows(p, depth + 1), ...(p.surfaces ?? []).map((s) => surfaceRow(p.path, s, depth + 1)));
   }
   return out;
 }
@@ -1180,6 +1406,14 @@ function featureRow(path, s, depth) {
   });
   b.title = s.op;
   kindIcon(b, OP_ICONS.has(s.op) ? `i-op-${s.op}` : "i-op-feature", s.op);
+  indent(b, depth);
+  return b;
+}
+/** A surface: clicking opens its control net to drag. */
+function surfaceRow(path, s, depth) {
+  const b = row(s.name, s.shown ? "" : "used", netKey === surfaceKey(s), () => toggleNet(path, s));
+  b.title = "Surface: click to show its control net";
+  kindIcon(b, "i-surface", "Surface");
   indent(b, depth);
   return b;
 }
@@ -2698,7 +2932,12 @@ addEventListener("keydown", (e) => {
   else if (e.key === "i" || e.key === "I") setView(view === "model" ? "images" : "model");
   else if (e.key === "d" || e.key === "D") setDraw(!drawMode);
   else if (e.key === "f" || e.key === "F") fit();
+  else if ((e.metaKey || e.ctrlKey) && (e.key === "z" || e.key === "Z") && netUndo.length) {
+    e.preventDefault();
+    undoNetMove();
+  }
   else if (e.key === "Escape") {
+    openNet(null);
     clearRefs();
     clearMeasure();
     input.value = "";

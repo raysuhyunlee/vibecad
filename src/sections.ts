@@ -1,0 +1,397 @@
+// Multi-section surfaces: the math that turns section and guide curves into one NURBS surface, with no kernel.
+import { solve } from "./spline.ts";
+import type { Vec3 } from "./lang.ts";
+import { basis } from "../viewer/nurbs.js";
+
+/** A guide this close to a section meets it, in mm, and is bent to meet it exactly. */
+export const MEET = 0.05;
+/** A guide within this angle of the tangent plane leaves along it, and so does a joint of a smooth curve, in degrees. */
+export const SMOOTH = 1;
+/** How far the surface may be from the exact blend of its curves, in mm. */
+export const FIT = 1e-4;
+/** How far it may be from tangent, in degrees. */
+const FIT_ANGLE = 0.02;
+const MAX_SPANS = 128;
+
+const add = (a: Vec3, b: Vec3, s = 1): Vec3 => [a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s];
+const sub = (a: Vec3, b: Vec3) => add(a, b, -1);
+const times = (a: Vec3, s: number): Vec3 => [a[0] * s, a[1] * s, a[2] * s];
+const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const len = (a: Vec3) => Math.hypot(...a);
+const cross = (a: Vec3, b: Vec3): Vec3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const angle = (a: Vec3, b: Vec3) => (Math.atan2(len(cross(a, b)), dot(a, b)) * 180) / Math.PI;
+
+type Span = { s: number; h: number; p0: Vec3; p1: Vec3; t0: Vec3; t1: Vec3; edge: number };
+
+/** A chain of edges as one curve by distance along it, from dense points and unit tangents. A closed one wraps around. */
+export class Track {
+  readonly spans: Span[] = [];
+  readonly length: number;
+  readonly closed: boolean;
+  /** Where two edges meet, and the angle between them there. */
+  readonly joints: Array<{ s: number; angle: number }> = [];
+  constructor(edges: Array<{ points: Vec3[]; tangents: Vec3[] }>, closed: boolean) {
+    let s = 0;
+    edges.forEach((e, edge) => {
+      for (let i = 1; i < e.points.length; i++) {
+        const p0 = e.points[i - 1]!, p1 = e.points[i]!, t0 = e.tangents[i - 1]!, t1 = e.tangents[i]!;
+        // An arc's length from its chord and the turn between its ends.
+        const half = Math.asin(Math.min(1, len(sub(t1, t0)) / 2));
+        const h = len(sub(p1, p0)) * (half < 1e-6 ? 1 : half / Math.sin(half));
+        if (h < 1e-12) continue;
+        this.spans.push({ s, h, p0, p1, t0, t1, edge });
+        s += h;
+      }
+    });
+    this.length = s;
+    this.closed = closed;
+    this.spans.forEach((b, i) => {
+      const a = i ? this.spans[i - 1]! : closed ? this.spans.at(-1)! : undefined;
+      if (a && (a.edge !== b.edge || i === 0)) this.joints.push({ s: b.s, angle: angle(a.t1, b.t0) });
+    });
+  }
+  private span(s: number): [Span, number] {
+    if (this.closed) s = ((s % this.length) + this.length) % this.length;
+    let lo = 0, hi = this.spans.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (this.spans[mid]!.s <= s) lo = mid;
+      else hi = mid - 1;
+    }
+    const at = this.spans[lo]!;
+    return [at, (s - at.s) / at.h];
+  }
+  at(s: number): Vec3 {
+    const [a, x] = this.span(s), y = 1 - x;
+    const p = add(times(a.p0, y * y * (1 + 2 * x)), a.p1, x * x * (3 - 2 * x));
+    return add(add(p, a.t0, a.h * x * y * y), a.t1, -a.h * x * x * y);
+  }
+  /** Unit to within the sampling. */
+  tangent(s: number): Vec3 {
+    const [a, x] = this.span(s), y = 1 - x;
+    return add(add(times(sub(a.p1, a.p0), (6 * x * y) / a.h), a.t0, y * (1 - 3 * x)), a.t1, x * (3 * x - 2));
+  }
+  edgeAt(s: number) {
+    return this.span(s)[0].edge;
+  }
+  /** The middle of one edge. */
+  middleOf(edge: number) {
+    const own = this.spans.filter((a) => a.edge === edge), mid = own[own.length >> 1]!;
+    return mid.s + mid.h / 2;
+  }
+  /** The joints strictly between two distances, going around a closed track as they do. */
+  jointsIn(from: number, to: number) {
+    const [a, b] = from < to ? [from, to] : [to, from], out: Array<{ s: number; angle: number }> = [];
+    const turns = this.closed ? [-2, -1, 0, 1, 2] : [0];
+    for (const t of turns) for (const j of this.joints) {
+      const s = j.s + t * this.length;
+      if (s > a + 1e-6 && s < b - 1e-6) out.push({ s, angle: j.angle });
+    }
+    return out;
+  }
+}
+
+/** Where two tracks come closest: the distance along each, and the gap left. */
+export function meet(a: Track, b: Track): { a: number; b: number; gap: number } {
+  const COUNT = 256;
+  const points = (t: Track) => Array.from({ length: COUNT + 1 }, (_, i) => t.at((t.length * i) / COUNT));
+  const pa = points(a), pb = points(b);
+  let x = 0, y = 0, best = Infinity;
+  pa.forEach((p, i) => pb.forEach((q, j) => {
+    const d = len(sub(p, q));
+    if (d < best) [x, y, best] = [(a.length * i) / COUNT, (b.length * j) / COUNT, d];
+  }));
+  const keep = (t: Track, s: number) => (t.closed ? s : Math.min(t.length, Math.max(0, s)));
+  // Newton on the two closest points, each kept on its track.
+  for (let i = 0; i < 40; i++) {
+    const r = sub(a.at(x), b.at(y)), ta = a.tangent(x), tb = b.tangent(y);
+    const c = dot(ta, tb), f = dot(r, ta), g = -dot(r, tb), det = 1 - c * c + 1e-9;
+    let nx = keep(a, x - (f + c * g) / det), ny = keep(b, y - (g + c * f) / det);
+    // Where one is held at its end, the other goes to the point nearest that end.
+    if (nx === 0 || nx === a.length) ny = keep(b, y + dot(sub(a.at(nx), b.at(y)), tb));
+    else if (ny === 0 || ny === b.length) nx = keep(a, x + dot(sub(b.at(ny), a.at(x)), ta));
+    const d = len(sub(a.at(nx), b.at(ny)));
+    if (d > best + 1e-12) break;
+    const moved = Math.abs(nx - x) + Math.abs(ny - y);
+    [x, y, best] = [nx, ny, d];
+    if (moved < 1e-11) break;
+  }
+  // An end that close is the end.
+  const snap = (t: Track, s: number) => (t.closed ? s : s < MEET ? 0 : s > t.length - MEET ? t.length : s);
+  return { a: snap(a, x), b: snap(b, y), gap: best };
+}
+
+/**
+ * The cubic spline through values at x, as weights on those values, so one set serves any data. A clamped end takes its
+ * slope as one more value, start then end; a free end is natural. One x is a constant. Returns weights and their slopes.
+ */
+function cardinal(x: number[], start = false, end = false) {
+  const n = x.length, cols = n + (start ? 1 : 0) + (end ? 1 : 0);
+  if (n === 1) return (_: number) => ({ w: [1], d: [0] });
+  const h = x.slice(1).map((v, i) => v - x[i]!);
+  const A = x.map(() => new Array<number>(n).fill(0)), R = x.map(() => new Array<number>(cols).fill(0));
+  const slope = (row: number, i: number, f: number) => {
+    R[row]![i + 1]! += f / h[i]!;
+    R[row]![i]! -= f / h[i]!;
+  };
+  for (let i = 1; i < n - 1; i++) {
+    A[i]![i - 1] = h[i - 1]!;
+    A[i]![i] = 2 * (h[i - 1]! + h[i]!);
+    A[i]![i + 1] = h[i]!;
+    slope(i, i, 6);
+    slope(i, i - 1, -6);
+  }
+  A[0]![0] = A[n - 1]![n - 1] = 1;
+  if (start) {
+    A[0]![0] = 2 * h[0]!;
+    A[0]![1] = h[0]!;
+    slope(0, 0, 6);
+    R[0]![n]! -= 6;
+  }
+  if (end) {
+    A[n - 1]![n - 1] = 2 * h[n - 2]!;
+    A[n - 1]![n - 2] = h[n - 2]!;
+    slope(n - 1, n - 2, -6);
+    R[n - 1]![cols - 1]! += 6;
+  }
+  const M = solve(A, R);
+  return (t: number) => {
+    let i = 0;
+    while (i < n - 2 && t > x[i + 1]!) i++;
+    const s = h[i]!, b = (t - x[i]!) / s, a = 1 - b;
+    const w = M[i]!.map((m, c) => (((a ** 3 - a) * m + (b ** 3 - b) * M[i + 1]![c]!) * s * s) / 6);
+    const d = M[i]!.map((m, c) => (((1 - 3 * a * a) * m + (3 * b * b - 1) * M[i + 1]![c]!) * s) / 6);
+    w[i]! += a;
+    w[i + 1]! += b;
+    d[i]! -= 1 / s;
+    d[i + 1]! += 1 / s;
+    return { w, d };
+  };
+}
+
+/** A track by the surface's own parameter, through given distances at given parameters. */
+function along(track: Track, x: number[], s: number[]) {
+  const map = cardinal(x);
+  const dist = (t: number) => {
+    const { w, d } = map(t);
+    return { s: w.reduce((q, v, i) => q + v * s[i]!, 0), d: d.reduce((q, v, i) => q + v * s[i]!, 0) };
+  };
+  return {
+    dist: (t: number) => dist(t).s,
+    at: (t: number) => track.at(dist(t).s),
+    slope: (t: number) => {
+      const m = dist(t);
+      return times(track.tangent(m.s), m.d);
+    },
+    /** Whether the distance only ever rises or only falls. */
+    steady: () => Array.from({ length: 201 }, (_, i) => dist(i / 200).d).every((d, _, all) => d * all[0]! > 0),
+    /** The parameters where its edges join. */
+    joints: () => track.jointsIn(s[0]!, s.at(-1)!).map((j) => {
+      let lo = 0, hi = 1;
+      const up = s.at(-1)! > s[0]!;
+      for (let i = 0; i < 60; i++) {
+        const mid = (lo + hi) / 2;
+        if (dist(mid).s < j.s === up) lo = mid;
+        else hi = mid;
+      }
+      return (lo + hi) / 2;
+    }),
+  };
+}
+
+/** The face a surface leaves at an end section, by distance along that section. */
+export interface Support {
+  normal(s: number): Vec3;
+  /** Along the face, square to the section, and off the face. */
+  out(s: number): Vec3;
+}
+export interface SectionSurface {
+  net: Vec3[][];
+  degree: [number, number];
+  knots: [number[], number[]];
+}
+
+/**
+ * Blends sections, with u along them, into a surface that follows the guides, with v along them. A cubic spline in v
+ * runs through the sections at each u, with its slope in the tangent plane at a supported end. Each guide then adds how
+ * far it is from the same spline through its own points at the sections. That is zero, with no slope, at the sections, so
+ * the surface holds every section and stays tangent. Between guides it is spread by a cubic spline in u.
+ */
+export function blendSections(
+  sections: Track[], guides: Track[], support: { start?: Support | undefined; end?: Support | undefined },
+  fail: (message: string, hint: string) => never,
+): SectionSurface {
+  const last = sections.length - 1;
+  // Where each guide meets each section, as distances along both.
+  const met = sections.map((s, i) => guides.map((g, j) => {
+    const m = meet(s, g);
+    if (m.gap > MEET) fail(`guide ${j + 1} misses section ${i + 1} by ${m.gap.toFixed(3)} mm`, `Every guide must cross every section; within ${MEET} mm counts.`);
+    return m;
+  }));
+  // On a closed section, the part used leaves out the widest gap between guides.
+  const onSection = sections.map((t, i) => {
+    const s = met[i]!.map((m) => m.a);
+    if (!t.closed) return s;
+    if (guides.length < 2) fail(`section ${i + 1} is closed`, "Sections are open curves. On a closed edge, give two or more guides: they mark the part to use.");
+    const wrap = s.map((v) => ((v % t.length) + t.length) % t.length), sorted = [...wrap].sort((a, b) => a - b);
+    let from = sorted[0]!, widest = sorted[0]! + t.length - sorted.at(-1)!;
+    sorted.forEach((v, q) => {
+      if (q && v - sorted[q - 1]! > widest) [from, widest] = [v, v - sorted[q - 1]!];
+    });
+    return wrap.map((v) => (v < from ? v + t.length : v));
+  });
+  let order = guides.map((_, j) => j).sort((a, b) => onSection[0]![a]! - onSection[0]![b]!);
+  // Each section's distances at the surface's u parameters: its guides, and with fewer than two, its own ends.
+  let spots = sections.map((t, i) => {
+    const s = order.map((j) => onSection[i]![j]!);
+    if (guides.length >= 2) return s;
+    const ends = [t.at(0), t.at(t.length)] as const, first = sections[0]!;
+    const same = len(sub(ends[0], first.at(0))) + len(sub(ends[1], first.at(first.length)));
+    const flipped = len(sub(ends[1], first.at(0))) + len(sub(ends[0], first.at(first.length)));
+    const inner = s.filter((v) => v > 0 && v < t.length);
+    return flipped < same ? [t.length, ...inner, 0] : [0, ...inner, t.length];
+  });
+  const rising = (a: number[]) => a.every((v, i) => !i || v > a[i - 1]! + 1e-6);
+  const crossed = () => fail("the guides and sections do not make a grid", "Each guide must cross the sections in the order given, without crossing another guide, and one at a section's end must be at that end of every section.");
+  if (spots.some((s) => s.length !== spots[0]!.length || !(rising(s) || rising([...s].reverse())))) crossed();
+
+  // A supported surface's normal agrees with its face's, so thickening goes the same way on both.
+  const end = support.start ? 0 : last, held = support.start ?? support.end;
+  if (held) {
+    const s = spots[end]!, mid = (s[0]! + s.at(-1)!) / 2;
+    const du = times(sections[end]!.tangent(mid), Math.sign(s.at(-1)! - s[0]!));
+    const dv = times(held.out(mid), support.start ? 1 : -1);
+    if (dot(cross(du, dv), held.normal(mid)) < 0) {
+      spots = spots.map((x) => [...x].reverse());
+      order = [...order].reverse();
+    }
+  }
+
+  /** Parameters from 0 to 1 at the spots, averaged over the curves so each strays least from its own length. */
+  const shared = (all: number[][]) => all[0]!.map((_, q) => all.reduce((sum, s) => sum + (s[q]! - s[0]!) / (s.at(-1)! - s[0]!), 0) / all.length);
+  const us = shared(spots);
+  const S = sections.map((t, i) => along(t, us, spots[i]!));
+  const guideSpots = order.map((j) => sections.map((_, i) => met[i]![j]!.b));
+  if (guideSpots.some((s) => !(rising(s) || rising([...s].reverse())))) crossed();
+  const samples = Array.from({ length: 33 }, (_, i) => i / 32);
+  let vs: number[];
+  if (guides.length) vs = shared(guideSpots);
+  else {
+    const steps = S.slice(1).map((c, i) => samples.reduce((sum, u) => sum + len(sub(c.at(u), S[i]!.at(u))), 0));
+    vs = shared([steps.reduce((at, d) => [...at, at.at(-1)! + d], [0])]);
+  }
+  const G = order.map((j, q) => along(guides[j]!, vs, guideSpots[q]!));
+  S.slice(1).forEach((c, i) => {
+    if (samples.some((u) => len(sub(c.at(u), S[i]!.at(u))) < 1e-3)) fail(`sections ${i + 1} and ${i + 2} touch`, "Keep the sections apart all along.");
+  });
+  if ([...S, ...G].some((c) => !c.steady())) fail("the guides cross the sections too unevenly", "Space the crossings more alike on each section and guide, or use fewer guides.");
+  const smooth = (what: string, t: Track, s: number[]) => {
+    const corner = t.jointsIn(s[0]!, s.at(-1)!).find((j) => j.angle > SMOOTH);
+    if (corner) fail(`${what} has a ${corner.angle.toFixed(1)} degree corner at [${t.at(corner.s).map((v) => +v.toFixed(3))}]`, "Sections and guides must be smooth. Use an arc or a spline at the corner, or a surface on each side of it.");
+  };
+  sections.forEach((t, i) => smooth(`section ${i + 1}`, t, spots[i]!));
+  order.forEach((j, q) => smooth(`guide ${j + 1}`, guides[j]!, guideSpots[q]!));
+
+  const inU = cardinal(guides.length >= 2 ? us : [0]);
+  const inV = cardinal(vs, !!support.start, !!support.end);
+  // With one guide, its u is where it meets the sections, which may be an end.
+  const hits = spots.map((s, i) => s.findIndex((v) => Math.abs(v - onSection[i]![0]!) < 1e-9));
+  if (guides.length === 1 && hits.some((q) => q !== hits[0])) crossed();
+  const guideU = guides.length === 1 ? [us[hits[0]!]!] : us;
+
+  /** The slope across a supported end, in the face's tangent plane and through each guide's own slope. */
+  const slopeAt = (side: "start" | "end") => {
+    const face = support[side]!, i = side === "start" ? 0 : last, next = side === "start" ? 1 : last - 1, sign = side === "start" ? 1 : -1;
+    const plain = (u: number) => times(face.out(S[i]!.dist(u)), (sign * len(sub(S[next]!.at(u), S[i]!.at(u)))) / Math.abs(vs[next]! - vs[i]!));
+    const off = G.map((g, q) => {
+      const s = S[i]!.dist(guideU[q]!), d = g.slope(vs[i]!), n = face.normal(s);
+      const tilt = (Math.asin(Math.min(1, Math.abs(dot(d, n)) / len(d))) * 180) / Math.PI;
+      if (tilt > SMOOTH) {
+        fail(`guide ${order[q]! + 1} leaves section ${i + 1} ${tilt.toFixed(1)} degrees off its tangent face`,
+          "End the guide there with a spline, which takes the face's direction by itself, or draw it tangent to the face.");
+      }
+      if (sign * dot(d, face.out(s)) <= 0) fail(`guide ${order[q]! + 1} runs back over the face at section ${i + 1}`, "The guide must leave the section away from its tangent face.");
+      return sub(d, plain(guideU[q]!));
+    });
+    return (u: number): Vec3 => {
+      const s = S[i]!.dist(u), n = face.normal(s), { w } = inU(u);
+      const d = off.reduce((sum, o, q) => add(sum, o, w[q]), plain(u));
+      const t = sub(d, times(n, dot(d, n)));
+      if (sign * dot(t, face.out(s)) <= 0) fail(`the surface would fold back over the face at section ${i + 1}`, "Point the guides more squarely away from the section.");
+      return t;
+    };
+  };
+  const slopes = (["start", "end"] as const).filter((side) => support[side]).map(slopeAt);
+
+  // Everything at one u, and everything at one v, is worked out once, so a grid of points costs little.
+  const mix = (w: number[], data: Vec3[]) => data.reduce((sum, p, i) => add(sum, p, w[i]), [0, 0, 0] as Vec3);
+  const columns = new Map<number, { data: Vec3[]; w: number[] }>(), rows = new Map<number, { w: number[]; off: Vec3[] }>();
+  const guideData = G.map((g) => [...vs.map((v) => g.at(v)), ...(support.start ? [g.slope(0)] : []), ...(support.end ? [g.slope(1)] : [])]);
+  const point = (u: number, v: number): Vec3 => {
+    let c = columns.get(u), r = rows.get(v);
+    if (!c) columns.set(u, (c = { data: [...S.map((s) => s.at(u)), ...slopes.map((f) => f(u))], w: inU(u).w }));
+    if (!r) {
+      const { w } = inV(v);
+      rows.set(v, (r = { w, off: G.map((g, q) => sub(g.at(v), mix(w, guideData[q]!))) }));
+    }
+    return add(mix(r.w, c.data), mix(c.w, r.off));
+  };
+
+  // A cubic with a double knot where curves join, since only their direction is continuous there, and as many even
+  // spans between as it takes. Sites are the Greville points, where interpolation always has one answer.
+  const tidy = (a: number[]) => [...a].sort((x, y) => x - y).filter((v, i, all) => v > 1e-6 && v < 1 - 1e-6 && (!i || v - all[i - 1]! > 1e-6));
+  const axis = (simple: number[], double: number[]) => {
+    const twice = tidy(double), once = tidy(simple).filter((v) => twice.every((d) => Math.abs(v - d) > 1e-6));
+    const stops = [0, ...[...twice, ...once].sort((a, b) => a - b), 1];
+    return (spans: number) => {
+      const knots = [0, 0, 0, 0], middles: number[] = [];
+      stops.slice(1).forEach((b, i) => {
+        const a = stops[i]!, count = Math.max(1, Math.ceil((b - a) * spans - 1e-9));
+        for (let q = 1; q <= count; q++) {
+          const t = q === count ? b : a + ((b - a) * q) / count;
+          middles.push(a + ((b - a) * (q - 0.5)) / count);
+          if (t < 1) knots.push(...(twice.includes(t) ? [t, t] : [t]));
+        }
+      });
+      knots.push(1, 1, 1, 1);
+      const count = knots.length - 4;
+      const sites = Array.from({ length: count }, (_, i) => (knots[i + 1]! + knots[i + 2]! + knots[i + 3]!) / 3);
+      return { knots, count, sites, middles, row: (t: number) => [...basis(knots, count, 3, t)] };
+    };
+  };
+  const axisU = axis(us, S.flatMap((c) => c.joints())), axisV = axis(vs, G.flatMap((c) => c.joints()));
+  for (let nu = 4, nv = 4; ; ) {
+    const U = axisU(nu), V = axisV(nv);
+    const half = solve(U.sites.map(U.row), U.sites.map((u) => V.sites.flatMap((v) => point(u, v))));
+    const byV = V.sites.map((_, j) => half.flatMap((r) => r.slice(3 * j, 3 * j + 3)));
+    const full = solve(V.sites.map(V.row), byV);
+    const net = U.sites.map((_, i) => full.map((r) => r.slice(3 * i, 3 * i + 3) as Vec3));
+    const at = (bu: number[], bv: number[]) => bu.reduce((sum, w, i) => (w ? add(sum, mix(bv, net[i]!), w) : sum), [0, 0, 0] as Vec3);
+    const miss = (a: number[], b: number[]) => {
+      const rowsV = b.map(V.row);
+      return Math.max(...a.map((u) => {
+        const bu = U.row(u);
+        return Math.max(...b.map((v, j) => len(sub(at(bu, rowsV[j]!), point(u, v)))));
+      }));
+    };
+    let badU = miss(U.middles, V.sites) > FIT / 2, badV = miss(U.sites, V.middles) > FIT / 2;
+    // Tangency: on the sites only more spans along v help, and between them, along u.
+    for (const side of ["start", "end"] as const) {
+      if (!support[side]) continue;
+      const [edge, inner, i] = side === "start" ? [0, 1, 0] : [V.count - 1, V.count - 2, last];
+      const tilted = (u: number) => {
+        const bu = U.row(u), n = support[side]!.normal(S[i]!.dist(u));
+        const d = bu.reduce((sum, w, q) => add(sum, sub(net[q]![inner!]!, net[q]![edge!]!), w), [0, 0, 0] as Vec3);
+        return (Math.asin(Math.min(1, Math.abs(dot(d, n)) / len(d))) * 180) / Math.PI > FIT_ANGLE;
+      };
+      if (U.sites.some(tilted)) badV = true;
+      else if (U.middles.some(tilted)) badU = true;
+    }
+    if (!badU && !badV) return { net, degree: [3, 3], knots: [U.knots, V.knots] };
+    if ((badU && nu >= MAX_SPANS) || (badV && nv >= MAX_SPANS)) {
+      fail(`the surface cannot follow its curves within ${FIT} mm`, "A curve or the tangent face bends too sharply. Use smoother curves, or split the surface there.");
+    }
+    if (badU) nu *= 2;
+    if (badV) nv *= 2;
+  }
+}

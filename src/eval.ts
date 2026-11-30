@@ -2,10 +2,12 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { BooleanOp, JoinType, OcctKernel, SweepMode, TransitionMode, type EvolutionData, type LabelTag, type ShapeHandle } from "occt-wasm";
+import { netCoords } from "./net.ts";
+import { blendSections, FIT, meet, Track, type SectionSurface, type Support } from "./sections.ts";
 import { interpolateWithTangents } from "./spline.ts";
 import {
-  BODY, EdgeSel, Instance, isWorld, originOf, Solid, world,
-  EASES, type CheckDef, type Ease, type FaceRef, type Helix, type JointDef, type KnurlPattern, type MateDef, type MotionDef, type Plane, type PortDef, type PortRef, type Profile, type Query, type Spine, type Src, type Vec3,
+  BODY, EdgeSel, Instance, isWorld, MultiSection, NetSurface, originOf, Solid, Spine, world,
+  EASES, type CheckDef, type Ease, type EdgeRef, type FaceRef, type Helix, type JointDef, type KnurlPattern, type MateDef, type MotionDef, type Plane, type PortDef, type PortRef, type Profile, type Query, type Src, Surface, type Vec3,
 } from "./lang.ts";
 
 const HASH_BOUND = 2147483647;
@@ -32,6 +34,19 @@ export class CadError extends Error {
   }
 }
 
+/** A surface of a part: shown as a sheet when the part gives it, else only used by its features. */
+export interface SurfaceInfo {
+  name: string;
+  src: Src;
+  net: Vec3[][];
+  degree: [number, number];
+  weights?: number[][];
+  /** Flat knots along u and v; uniform and clamped without them. */
+  knots?: [number[], number[]];
+  shown: boolean;
+  /** Per point, whether the app can move it: its numbers are written as numbers in the call. */
+  editable: boolean[][];
+}
 export interface FaceInfo {
   /** Unique within the part: "<name>" or "<name>~2" when a face was split. */
   id: string;
@@ -76,6 +91,7 @@ export interface PartResult {
   faces: FaceInfo[];
   steps: StepInfo[];
   bodies: BodyInfo[];
+  surfaces: SurfaceInfo[];
 }
 export interface CheckResult {
   name: string;
@@ -217,6 +233,9 @@ export function getKernel() {
 
 // --- Graph evaluation -------------------------------------------------------
 
+/** What an error names: the feature or surface at fault. */
+type Where = { op: string; src: Src };
+type Net = { net: Vec3[][]; degree: [number, number]; weights?: number[][]; knots?: [number[], number[]] };
 type Nurbs = { degree: number; poles: Vec3[]; weights: number[]; knots: number[]; mults: number[]; periodic: boolean };
 
 class Evaluator {
@@ -225,6 +244,7 @@ class Evaluator {
   /** The features of the part being built. */
   store: FeatureStore | undefined;
   readonly keys = new Map<Solid, string>();
+  readonly sectionNets = new Map<Surface, SectionSurface>();
   constructor(k: OcctKernel) {
     this.k = k;
   }
@@ -727,20 +747,39 @@ class Evaluator {
     if ("radius" in s) {
       return k.makeHelixWireHanded(vec([0, 0, 0]), vec([0, 0, 1]), s.pitch, s.height, s.radius, s.left);
     }
+    return k.makeWire(this.spineEdges(s));
+  }
+
+  /** One edge per segment, in order. A spline at an end with a normal given there is laid square to that normal. */
+  spineEdges(s: Spine, square: { start?: Vec3; end?: Vec3 } = {}) {
+    const k = this.k;
     let at = s.start;
     const made: ShapeHandle[] = [];
     for (const seg of s.segments) {
       const end = seg.t === "spline" ? seg.through.at(-1)! : seg.to;
       if (seg.t === "line") made.push(k.makeLineEdge(vec(at), vec(end)));
       else if (seg.t === "arc") made.push(k.makeArcEdge(vec(at), vec(seg.through), vec(end)));
-      else if (seg.t === "spline") made.push(k.interpolatePoints([at, ...seg.through].map(vec), false));
+      else if (seg.t === "spline") {
+        const points = [at, ...seg.through], free = k.interpolatePoints(points.map(vec), false);
+        const a = made.length === 0 ? square.start : undefined, b = made.length === s.segments.length - 1 ? square.end : undefined;
+        if (!a && !b) made.push(free);
+        else {
+          const { first, last } = k.curveParameters(free);
+          const lay = (t: number, n: Vec3 | undefined) => {
+            const d = norm(tuple(k.curveTangent(free, t)));
+            return n ? sub(d, scale(n, dot(d, n))) : d;
+          };
+          const c = interpolateWithTangents(points, lay(first, a), lay(last, b));
+          made.push(k.makeBSplineEdge(c.poles.flat(), [], c.knots, c.mults, 3));
+        }
+      }
       else {
         const prev = made.at(-1)!;
         made.push(k.makeTangentArc(vec(at), k.curveTangent(prev, k.curveParameters(prev).last), vec(end)));
       }
       at = end;
     }
-    return k.makeWire(made);
+    return made;
   }
 
   /** The profile starts square to the spine's start, then rides along it. */
@@ -872,6 +911,207 @@ class Evaluator {
     return { degree: data.degree, poles, weights: data.weights.length ? data.weights : poles.map(() => 1), knots: data.knots, mults: data.multiplicities, periodic: data.periodic };
   }
 
+  /** A surface's control net: its own, or one fitted to its sections and guides. */
+  netOf(s: Surface): Net {
+    if (s instanceof NetSurface) return s;
+    if (!(s instanceof MultiSection)) throw new Error("not a surface");
+    let made = this.sectionNets.get(s);
+    if (!made) this.sectionNets.set(s, (made = this.blend(s)));
+    return made;
+  }
+
+  /** Edges in order as one track, each run the way the chain goes. */
+  track3d(edges: Array<{ e: ShapeHandle; back: boolean }>, closed: boolean) {
+    const k = this.k, COUNT = 128;
+    return new Track(edges.map(({ e, back }) => {
+      const { first, last } = k.curveParameters(e);
+      const at = Array.from({ length: COUNT + 1 }, (_, i) => first + ((last - first) * (back ? COUNT - i : i)) / COUNT);
+      return { points: at.map((t) => tuple(k.curvePointAtParam(e, t))), tangents: at.map((t) => scale(norm(tuple(k.curveTangent(e, t))), back ? -1 : 1)) };
+    }), closed);
+  }
+
+  /** The chains that selected edges make, each with its edges in order. */
+  chains(where: Where, ref: EdgeRef) {
+    const k = this.k, e = this.eval(ref.solid);
+    const left = this.selectEdges(where, e.shape, e, ref.edges).map((edge) => {
+      const { first, last } = k.curveParameters(edge);
+      return { e: edge, a: tuple(k.curvePointAtParam(edge, first)), b: tuple(k.curvePointAtParam(edge, last)) };
+    });
+    const near = (p: Vec3, q: Vec3) => Math.hypot(...sub(p, q)) < 1e-5;
+    const ends = left.flatMap((x) => [x.a, x.b]);
+    const fork = ends.find((p) => ends.filter((q) => near(p, q)).length > 2);
+    if (fork) {
+      throw new CadError("BAD_SURFACE", `the selected edges fork at [${fork.map(round)}]`, where.src, "Select edges that run end to end, such as with edges.between().");
+    }
+    const out: Array<{ track: Track; edges: ShapeHandle[] }> = [];
+    while (left.length) {
+      const seed = left.shift()!;
+      const chain = [{ ...seed, back: false }];
+      let head = seed.a, tail = seed.b;
+      for (;;) {
+        if (near(head, tail)) break;
+        const i = left.findIndex((x) => [x.a, x.b].some((p) => near(p, head) || near(p, tail)));
+        if (i < 0) break;
+        const x = left.splice(i, 1)[0]!;
+        if (near(x.a, tail) || near(x.b, tail)) {
+          const back = near(x.b, tail);
+          chain.push({ ...x, back });
+          tail = back ? x.a : x.b;
+        } else {
+          const back = near(x.a, head);
+          chain.unshift({ ...x, back });
+          head = back ? x.b : x.a;
+        }
+      }
+      out.push({ track: this.track3d(chain, near(head, tail)), edges: chain.map((c) => c.e) });
+    }
+    return out;
+  }
+
+  blend(s: MultiSection): SectionSurface {
+    const k = this.k, where: Where = { op: "multiSection", src: s.src };
+    const fail = (message: string, hint: string): never => {
+      throw new CadError("BAD_SURFACE", message, s.src, hint);
+    };
+    const all = (c: Spine | EdgeRef) =>
+      c instanceof Spine ? [{ track: this.track3d(this.spineEdges(c).map((e) => ({ e, back: false })), false), edges: [] as ShapeHandle[] }] : this.chains(where, c);
+    const guides = s.guides.map((g, j) => {
+      const found = all(g);
+      return found.length === 1 ? found[0]!.track : fail(`guide ${j + 1}'s edges make ${found.length} separate chains`, "Select edges that run end to end.");
+    });
+    // Of several chains, such as an edge broken by notches, the guides say which one is meant.
+    const sections = s.sections.map((c, i) => {
+      const found = all(c);
+      if (found.length > 1 && !guides.length) fail(`section ${i + 1}'s edges make ${found.length} separate chains`, "Select edges that run end to end, or give guides that cross the chain you mean.");
+      const gap = (t: Track) => guides.reduce((sum, g) => sum + meet(t, g).gap, 0);
+      return found.length === 1 ? found[0]! : found.map((f) => ({ f, gap: gap(f.track) })).reduce((a, b) => (b.gap < a.gap ? b : a)).f;
+    });
+    const supportOf = (i: number): Support | undefined => {
+      const ref = s.sections[i]!, { track, edges } = sections[i]!;
+      if (ref instanceof Spine || ref.tangent === undefined) return undefined;
+      const e = this.eval(ref.solid);
+      const faces = this.selectFaces(where, e.shape, e, [ref.tangent]);
+      const beside = edges.map((edge) => faces.filter((f) => k.getSubShapes(f, "edge").some((x) => k.isSame(x, edge))));
+      const faceAt = (at: number) => {
+        const f = beside[track.edgeAt(at)]!;
+        return f.length === 1 ? f[0]!
+          : fail(`section ${i + 1} has ${f.length || "no"} ${ref.tangent} faces along it`, "tangent must name one face beside each edge of the section.");
+      };
+      const normals = new Map<number, Vec3>();
+      const normal = (at: number) => {
+        let n = normals.get(at);
+        if (!n) normals.set(at, (n = this.normalAt(faceAt(at), track.at(at))));
+        return n;
+      };
+      // Which side of an edge the face is on is the same all along it, and clearest at its middle.
+      const sides = new Map<number, number>();
+      const across = (at: number) => norm(cross(normal(at), track.tangent(at)));
+      const out = (at: number) => {
+        const edge = track.edgeAt(at);
+        let side = sides.get(edge);
+        if (side === undefined) {
+          const mid = track.middleOf(edge), step = Math.min(0.01, track.length * 1e-3), p = track.at(mid), d = across(mid);
+          const off = (q: number) => k.distanceBetween(faceAt(mid), k.makeVertex(...add(p, scale(d, q))));
+          sides.set(edge, (side = off(step) > off(-step) ? 1 : -1));
+        }
+        return scale(across(at), side);
+      };
+      return { normal, out };
+    };
+    const last = sections.length - 1;
+    const support = { start: supportOf(0), end: supportOf(last) };
+    // A guide that ends on a tangent section with a spline takes its direction there from the face.
+    const laid = s.guides.map((g, j) => {
+      const track = guides[j]!;
+      if (!(g instanceof Spine)) return track;
+      const square: { start?: Vec3; end?: Vec3 } = {};
+      for (const [i, face] of [[0, support.start], [last, support.end]] as const) {
+        if (!face) continue;
+        const m = meet(sections[i]!.track, track);
+        if (m.b === 0) square.start = face.normal(m.a);
+        else if (m.b === track.length) square.end = face.normal(m.a);
+      }
+      return square.start || square.end ? this.track3d(this.spineEdges(g, square).map((e) => ({ e, back: false })), false) : track;
+    });
+    return blendSections(sections.map((c) => c.track), laid, support, fail);
+  }
+
+  /** A face over a whole NURBS surface, which is clamped, so it runs from corner to corner. */
+  surfaceFace(surface: Surface): ShapeHandle {
+    const s = this.netOf(surface);
+    const knots = (count: number, degree: number) => {
+      const spans = count - degree;
+      return { knots: Array.from({ length: spans + 1 }, (_, i) => i / spans), mults: Array.from({ length: spans + 1 }, (_, i) => (i === 0 || i === spans ? degree + 1 : 1)) };
+    };
+    const own = (flat: number[]) => {
+      const each = [...new Set(flat)];
+      return { knots: each, mults: each.map((t) => flat.filter((x) => x === t).length) };
+    };
+    const u = s.knots ? own(s.knots[0]) : knots(s.net.length, s.degree[0]), v = s.knots ? own(s.knots[1]) : knots(s.net[0]!.length, s.degree[1]);
+    return this.k.nurbsSurface({
+      degreeU: s.degree[0], degreeV: s.degree[1], poles: s.net.map((r) => r.map(vec)), ...(s.weights && { weights: s.weights }),
+      knotsU: u.knots, knotsV: v.knots, multiplicitiesU: u.mults, multiplicitiesV: v.mults,
+    });
+  }
+
+  /** Thickening has no history, so faces are named by where they lie: the surface, the far skin, and a wall per net edge. */
+  thicken(n: Solid, s: Surface, thickness: number): Evaluated {
+    const k = this.k, f = this.surfaceFace(s);
+    let shape: ShapeHandle;
+    try {
+      shape = k.thicken(f, thickness, 1e-6);
+    } catch {
+      shape = f;
+    }
+    this.sound(n, shape, "The thickness may be more than the surface's tightest bend, against the normal for a negative thickness. Use a smaller thickness or a smoother net.");
+    const at = (u: number, v: number) => k.makeVertex(...tuple(k.pointOnSurface(f, u, v)));
+    const walls: Array<[string, ShapeHandle]> = [["u0", at(0, 0.5)], ["u1", at(1, 0.5)], ["v0", at(0.5, 0)], ["v1", at(0.5, 1)]];
+    const own = thickness > 0 ? "bottom" : "top", far = thickness > 0 ? "top" : "bottom";
+    const tags = new Map<number, Tag>();
+    const faces = this.faces(shape);
+    // The skins are the two largest faces; the surface's own one passes through its middle.
+    const skins = [...faces].sort((a, b) => k.getSurfaceArea(b) - k.getSurfaceArea(a)).slice(0, 2);
+    const middle = at(0.5, 0.5);
+    const [mine] = [...skins].sort((a, b) => k.distanceBetween(a, middle) - k.distanceBetween(b, middle));
+    for (const face of faces) {
+      let name: string;
+      if (skins.includes(face)) name = face === mine ? own : far;
+      else name = walls.reduce((a, b) => (k.distanceBetween(face, b[1]) < k.distanceBetween(face, a[1]) ? b : a))[0];
+      tags.set(this.hash(face), { name: `${n.name}.${name}`, node: n });
+    }
+    return { shape, tags };
+  }
+
+  /** Cuts away the prism of the surface swept along its mean normal, to the far side of the solid. */
+  split(n: Solid, host: Evaluated, s: Surface, keep: "below" | "above"): Evaluated {
+    const k = this.k, f = this.surfaceFace(s);
+    const solid = this.singleSolid(n, host);
+    let normal: Vec3 = [0, 0, 0];
+    for (let i = 0; i <= 4; i++) for (let j = 0; j <= 4; j++) normal = add(normal, tuple(k.surfaceNormal(f, i / 4, j / 4)));
+    if (Math.hypot(...normal) < 1e-9) throw new CadError("BAD_SURFACE", "the surface has no mean normal", n.src, "A surface that folds back on itself cannot split; use a flatter net.");
+    normal = norm(normal);
+    const reach = [solid, f].map((x) => k.getBoundingBox(x)).reduce((d, b) => d + Math.hypot(b.xmax - b.xmin, b.ymax - b.ymin, b.zmax - b.zmin), 0);
+    const dir = scale(normal, keep === "below" ? 2 * reach : -2 * reach);
+    const tool = k.extrude(f, dir[0], dir[1], dir[2]);
+    const ev = k.booleanOp(BooleanOp.Cut, [solid], [tool], { inputFaceHashes: this.hashes([host]), hashUpperBound: HASH_BOUND });
+    const before = k.getVolume(solid), after = this.faces(ev.result).length ? k.getVolume(ev.result) : 0;
+    if (after < 1e-9 * before || before - after < 1e-9 * before) {
+      throw new CadError("BAD_SURFACE", `split ${after ? "removed nothing" : "removed the whole solid"}`, n.src,
+        "The surface should cross the solid; keep \"below\" keeps the side against its normal, u cross v.");
+    }
+    const r = this.track(n, ev.result, ev, [host]);
+    // A face from the prism's walls means the surface stopped short of the solid's edge.
+    for (const [h, t] of r.tags) {
+      if (t.node !== n) continue;
+      const face = this.faces(ev.result).find((x) => this.hash(x) === h)!;
+      const on = k.projectPointOnFace(face, k.getSurfaceCenterOfMass(face));
+      if (k.distanceBetween(k.makeVertex(on.x, on.y, on.z), f) > 1e-4) {
+        throw new CadError("BAD_SURFACE", "the surface does not reach past the solid", n.src, "Extend the net's edges past the solid on every side.");
+      }
+    }
+    return r;
+  }
+
   loft(n: Solid, sections: Array<{ profile: Profile; on: Plane | FaceRef }>, ruled: boolean) {
     const k = this.k;
     const placed = sections.map(({ profile, on }) => {
@@ -961,6 +1201,8 @@ class Evaluator {
         return this.sweep(n, a.profile, a.spine, a.x);
       case "loft":
         return this.loft(n, a.sections, a.ruled);
+      case "thicken":
+        return this.thicken(n, a.surface, a.thickness);
       case "importStep": {
         if (!existsSync(a.path)) {
           throw new CadError("STEP_NOT_FOUND", `No STEP file at ${a.path}`, n.src, "The path is relative to the source file that calls importStep.");
@@ -983,7 +1225,10 @@ class Evaluator {
       case "union":
       case "intersect": {
         const op = { cut: BooleanOp.Cut, union: BooleanOp.Fuse, intersect: BooleanOp.Common }[n.op];
+        // A fitted surface misses the edge it leaves by up to FIT, which a union must see as touching.
+        const fitted = n.op === "union" && inputs.some((i) => [...i.tags.values()].some((t) => t.node.args.surface instanceof MultiSection));
         const ev = k.booleanOp(op, [first.shape], inputs.slice(1).map((i) => i.shape), {
+          ...(fitted && { fuzzyValue: 10 * FIT }),
           inputFaceHashes: this.hashes(inputs),
           hashUpperBound: HASH_BOUND,
         });
@@ -996,6 +1241,14 @@ class Evaluator {
             "CUT_NO_EFFECT", "cut removed nothing", n.src,
             "Check that the tools overlap the body. A swept helix crossing a coaxial cylinder fails in the kernel; use thread() instead.",
           );
+        }
+        // It can also lose an input of a union whose faces nearly meet.
+        if (n.op === "union") {
+          const most = Math.max(...inputs.map((i) => k.getVolume(i.shape)));
+          if (k.getVolume(ev.result) < (1 - 1e-6) * most) {
+            throw new CadError("BAD_SHAPE", `union "${n.name}" came out smaller than one of its inputs`, n.src,
+              "The kernel lost a body, which happens where bodies only touch along an edge. Make them overlap, or share a whole face.");
+          }
         }
         return this.track(n, ev.result, ev, inputs);
       }
@@ -1049,6 +1302,8 @@ class Evaluator {
       }
       case "emboss":
         return this.emboss(n, first, a);
+      case "split":
+        return this.split(n, first, a.surface, a.keep);
       case "scale": {
         const o: Vec3 = a.origin;
         if (a.sx === a.sy && a.sy === a.sz) {
@@ -1369,7 +1624,7 @@ class Evaluator {
     return k.makeFace(wire);
   }
 
-  selectFaces(n: Solid, shape: ShapeHandle, e: Evaluated, names: string[]) {
+  selectFaces(n: Where, shape: ShapeHandle, e: Evaluated, names: string[]) {
     const fs = this.faces(shape);
     const out = fs.filter((f) => {
       const t = e.tags.get(this.hash(f));
@@ -1379,7 +1634,7 @@ class Evaluator {
     return out;
   }
 
-  selectEdges(n: Solid, solid: ShapeHandle, e: Evaluated, sel: EdgeSel) {
+  selectEdges(n: Where, solid: ShapeHandle, e: Evaluated, sel: EdgeSel) {
     const k = this.k;
     const edgeFaces = new Map<number, string[]>();
     for (const f of this.faces(solid)) {
@@ -1411,7 +1666,7 @@ class Evaluator {
     return out;
   }
 
-  noMatch(n: Solid, what: string, e: Evaluated) {
+  noMatch(n: Where, what: string, e: Evaluated) {
     const names = [...new Set([...e.tags.values()].map((t) => t.name))].sort();
     return new CadError(
       "EMPTY_SELECTION",
@@ -1869,6 +2124,7 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
       "Join the pieces, or give each its own body: part(..., () => ({ bodies: { a, b } }))");
   });
   const evaluated = split.map((b) => ev.eval(b.solid));
+  // A part of surfaces alone has an empty compound for its shape.
   const shape = evaluated.length === 1 ? evaluated[0]!.shape : k.makeCompound(evaluated.map((e) => e.shape));
   const tags = new Map(evaluated.flatMap((e) => [...e.tags]));
   const seen = new Map<string, number>();
@@ -1918,11 +2174,22 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
     const steps = own;
     return pieces.map((name) => ({ name, steps }));
   });
+  // The part's own surfaces, then those its features use, each once.
+  const found = new Map<Surface, string | undefined>(Object.entries(inst.surfaces ?? {}).map(([name, f]) => [f, name]));
+  for (const n of visit) if (n.args.surface instanceof Surface && !found.has(n.args.surface)) found.set(n.args.surface, undefined);
+  let unnamed = 0;
+  const surfaces: SurfaceInfo[] = [...found].map(([f, key]) => {
+    const { net, degree, weights, knots } = ev.netOf(f);
+    return {
+      name: f.name ?? key ?? `surface${++unnamed}`, src: f.src, net, degree, ...(weights && { weights }), ...(knots && { knots }),
+      shown: key !== undefined, editable: f instanceof NetSurface ? editableNet(f) : net.map((r) => r.map(() => false)),
+    };
+  });
 
   return {
     part: {
       path: "", type: inst.typeName, params: inst.params, src: inst.src,
-      volume: round(k.getVolume(shape)), bbox: bboxOf(k, shape), faces, steps, bodies,
+      volume: round(k.getVolume(shape)), bbox: bboxOf(k, shape, surfaces), faces, steps, bodies, surfaces,
     },
     mesh: {
       ...toMesh(k, shape, "", (h) => faceIndex.get(h) ?? -1),
@@ -1932,6 +2199,18 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
     ...(withSteps && { steps: stepMeshes }),
     shape,
   };
+}
+
+/** A part's surfaces placed with it: a control net moves with its surface. */
+const placedSurfaces = (p: PartResult, mat: Mat) => (p.surfaces ?? []).map((f) => ({ ...f, net: f.net.map((r) => r.map((q) => apply(mat, q))) }));
+
+/** Which points of a surface's net are numbers in its call, read from its source file as it is now. */
+function editableNet(f: NetSurface): boolean[][] {
+  let coords: ReturnType<typeof netCoords>;
+  try {
+    coords = netCoords(readFileSync(f.src.file, "utf8"), f.src.line, f.src.col);
+  } catch {}
+  return f.net.map((r, i) => r.map((_, j) => !!coords?.[i]?.[j]?.every((c) => c !== null)));
 }
 
 function hashOf(parts: PartResult[], meshes: MeshData[]) {
@@ -2053,8 +2332,10 @@ export async function build(
     parts.push({
       ...b.part,
       path: leaf.path, type: leaf.inst.typeName, params: leaf.inst.params, src: leaf.inst.src,
-      bbox: bboxOf(k, shape),
       faces: b.part.faces.map((f) => ({ ...f, center: apply(mat, f.center).map(round) as Vec3 })),
+      // A control net moves with its surface.
+      surfaces: placedSurfaces(b.part, mat),
+      bbox: bboxOf(k, shape, placedSurfaces(b.part, mat)),
     });
   }
 
@@ -2073,9 +2354,17 @@ export async function build(
 function round(v: number) {
   return Math.round(v * 1e6) / 1e6;
 }
-function bboxOf(k: OcctKernel, s: ShapeHandle): Bbox {
-  const b = k.getBoundingBox(s);
-  const min: Vec3 = [round(b.xmin), round(b.ymin), round(b.zmin)];
-  const max: Vec3 = [round(b.xmax), round(b.ymax), round(b.zmax)];
+/** The shape's box, grown to hold the nets of shown surfaces, which hold their surfaces. */
+function bboxOf(k: OcctKernel, s: ShapeHandle, surfaces: SurfaceInfo[] = []): Bbox {
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  const grow = (p: number[]) => p.forEach((v, i) => ((lo[i] = Math.min(lo[i]!, v)), (hi[i] = Math.max(hi[i]!, v))));
+  if (k.getSubShapes(s, "face").length) {
+    const b = k.getBoundingBox(s);
+    grow([b.xmin, b.ymin, b.zmin]);
+    grow([b.xmax, b.ymax, b.zmax]);
+  }
+  for (const f of surfaces) if (f.shown) f.net.flat().forEach(grow);
+  if (lo[0] === Infinity) lo.fill(0), hi.fill(0);
+  const min = lo.map(round) as Vec3, max = hi.map(round) as Vec3;
   return { min, max, size: [round(max[0] - min[0]), round(max[1] - min[1]), round(max[2] - min[2])] };
 }

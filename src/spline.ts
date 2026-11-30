@@ -74,9 +74,9 @@ function dist(a: Vec3, b: Vec3) {
   return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 }
 
-/** Gaussian elimination with partial pivoting, three right-hand sides at once. */
-function solve(A: number[][], B: Vec3[]): Vec3[] {
-  const n = A.length, M = A.map((r) => [...r]), R = B.map((v) => [...v] as Vec3);
+/** Gaussian elimination with partial pivoting. Each row of B is one equation's right-hand sides, solved together. */
+export function solve<T extends number[]>(A: number[][], B: T[]): T[] {
+  const n = A.length, M = A.map((r) => [...r]), R = B.map((v) => [...v] as T), sides = B[0]!.length;
   for (let c = 0; c < n; c++) {
     let p = c;
     for (let r = c + 1; r < n; r++) if (Math.abs(M[r]![c]!) > Math.abs(M[p]![c]!)) p = r;
@@ -86,12 +86,12 @@ function solve(A: number[][], B: Vec3[]): Vec3[] {
       const f = M[r]![c]! / M[c]![c]!;
       if (f === 0) continue;
       for (let j = c; j < n; j++) M[r]![j]! -= f * M[c]![j]!;
-      for (let j = 0; j < 3; j++) R[r]![j]! -= f * R[c]![j]!;
+      for (let j = 0; j < sides; j++) R[r]![j]! -= f * R[c]![j]!;
     }
   }
   for (let c = n - 1; c >= 0; c--) {
-    for (let j = c + 1; j < n; j++) for (let d = 0; d < 3; d++) R[c]![d]! -= M[c]![j]! * R[j]![d]!;
-    for (let d = 0; d < 3; d++) R[c]![d]! /= M[c]![c]!;
+    for (let j = c + 1; j < n; j++) for (let d = 0; d < sides; d++) R[c]![d]! -= M[c]![j]! * R[j]![d]!;
+    for (let d = 0; d < sides; d++) R[c]![d]! /= M[c]![c]!;
   }
   return R;
 }

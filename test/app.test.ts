@@ -163,6 +163,19 @@ test("switching files rebuilds the new entry and stays inside the root", async (
   assert.equal(src.lines[0], "export const size = 1;");
 });
 
+test("moving a control point rewrites its numbers in the source", async () => {
+  const file = join(root, "parts/net.ts");
+  writeFileSync(file, `import { surface } from "vibecad";\nconst h = 2;\nexport const s = surface([\n  [[0, 0, 0], [0, 10, h]],\n  [[10, 0, 0], [10, 10, 0]],\n]);\n`);
+  const at = { file: "parts/net.ts", line: 3, col: 18 };
+  assert.equal((await post("/surface/point", { ...at, i: 1, j: 0, point: [10.004, -1.5, 3] })).status, 200);
+  assert.match(readFileSync(file, "utf8"), /\[\[10, -1\.5, 3\], \[10, 10, 0\]\]/);
+  const computed = await post("/surface/point", { ...at, i: 0, j: 1, point: [0, 10, 4] });
+  assert.equal(computed.status, 409);
+  assert.match(((await computed.json()) as any).error, /computed in code/);
+  assert.equal((await post("/surface/point", { ...at, file: "../outside.ts", i: 0, j: 0, point: [0, 0, 0] })).status, 404);
+  rmSync(file);
+});
+
 test("new files appear in the list", async () => {
   const added = nextEvent((e) => e.type === "files" && e.files.includes("added.cad.ts"));
   await new Promise((ok) => setTimeout(ok, 100));

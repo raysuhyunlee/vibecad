@@ -32,7 +32,7 @@
 
 ## language
 
-- primitives: `box cylinder cone sphere knurl thread extrude revolve railRevolve sweep loft`
+- primitives: `box cylinder cone sphere knurl thread extrude revolve railRevolve sweep loft thicken`
 - placement: `box` is centered on XY with its base at z=0, not centered on z; `cylinder` and `cone` stand on z=0 about +z; `sphere` is centered on the origin
 - cost: each boolean is a full kernel operation, so hundreds of cuts one by one can take minutes or run out of memory; combine tool bodies into one first, or build a pattern another way
 - `knurl(radius, height, { pitch, depth, pattern, angle })` is a knurled cylinder placed like `cylinder`, with `radius` over the crests and faces `side top bottom`; `pattern` is `diamond` (grooves at +-`angle` from the axis, default 30), `pyramid` (grooves along and around the axis) or `straight`
@@ -40,6 +40,7 @@
 - `thread(radius, height, { pitch, depth, left })` is a threaded rod with 60 degree flanks placed like `cylinder`, with `radius` over the crests, flat ends and faces `side top bottom`; `depth` defaults to 0.5413 x `pitch`; cut it from a part to tap a hole, with `radius` the hole's major radius
 - a thread is built from flat triangles like a knurl, because the kernel silently fails to cut a swept helix where it crosses a coaxial cylinder; renders draw every triangle edge, so a thread looks dark
 - a `cut` that removes no volume fails with `CUT_NO_EFFECT`
+- a `union` smaller than one of its inputs fails with `BAD_SHAPE`, since the kernel can lose a body that only touches another
 - import: `importStep(file)` loads a STEP file as a solid, with its path relative to the calling source file
 - a STEP file is an assembly: a body that stays several solids from one import becomes a body per solid, named after the lowest STEP instance that holds it, with the file's `__:1` suffix dropped and repeats numbered `-1`, `-2`; the part's only `body` takes the names as they are, another body prefixes its own, `motor.HORN`; each lists the body's features
 - an imported file has no feature names, so its faces are `<feature>.face[i]` in file order; replacing the file can renumber them, so prefer selecting the whole feature, `edges.of("motor").curve("circle")`
@@ -72,10 +73,20 @@
 - the section is the true cut on +x, x the radius and y the height, and must pass through the point where the rail crosses +x; that point traces the rail, and each other direction scales the section from the axis by the rail's reach there over its reach on +x
 - a rail revolve is exact: each face is the product of a rail segment and a section segment as NURBS; walls take their section segment's name, with `~2` for each further rail segment, and a segment on the axis makes no face, and a flat segment makes a plane
 - a section across the axis or off the rail is `BAD_PROFILE`; a rail that does not go around the axis, or crosses +x more than once, is `BAD_RAIL`, and one that another ray from the axis crosses twice can make `BAD_SHAPE`
+- `surface(net, { degree, weights })` is a freeform NURBS surface from a grid of control points, `net[i][j]` with i along u and j along v; it passes through the four corners and is pulled toward the other points, harder with a larger weight; degree is per direction, default cubic or less, and knots are uniform; the normal is u cross v
+- `surface.named(name)` names it; the name is not part of a feature's key
+- a surface is a value, not a solid: `thicken(surface, thickness)` makes it a solid along the normal, or against it when negative, with faces `top` on the normal's side, `bottom`, and a wall per net edge, `u0 u1 v0 v1`; one thicker than the surface's tightest bend is `BAD_SHAPE`
+- `multiSection([a, b, ...], { guides })` is a surface through two or more open section curves in order, following the guides; a curve is a `spine` or `onEdge(solid, edges, { tangent })`, the solid's selected edges as one chain; u runs along the sections and v from the first to the last
+- every guide crosses every section, within 0.05 mm, and is bent to meet it exactly; the outer two of several guides trim the sections; a closed edge needs two, and the part used leaves out the widest gap between them; of several chains, the one nearest the guides is used
+- `tangent` names the solid's faces along the first or last section, one beside each edge; the surface leaves them in their tangent plane, and its normal agrees with theirs, the first section's if both have one; a guide that ends there with a spline takes its direction from the face, and any other guide must leave within 1 degree of it
+- sections and guides are smooth to 1 degree, and each is used only between its crossings, so a corner past them is allowed; sections do not touch
+- the surface is a bicubic net fitted within 0.0001 mm of the exact blend and 0.02 degrees of tangent where it is checked, at and between its interpolation sites, with the net's own knots; its points cannot be dragged; curves that do not fit these rules are `BAD_SURFACE`
+- thickening makes walls square to the surface, so to join a thickened surface to the solid it leaves, the solid's wall there must be square to its face too, or run under the new wall; a wedge between them leaves the bodies touching only along an edge; a union with faces from a `multiSection` treats gaps up to 0.001 mm as touching
+- `solid.split(surface, { keep })` trims the solid, keeping the side against the normal, or along it with `keep: "above"`; it cuts the surface swept along its mean normal, so the surface must reach past the solid and every line along that normal must cross it once; the new face takes the feature's name; a surface that falls short, misses the solid, or removes all of it is `BAD_SURFACE`
 - `round(r)` rounds the corner at the current point, against lines or arcs; to round the start, end on it with an explicit `line(start)`
 - bad geometry stops at the call: an arc end off its circle, a round that does not fit or has no corner
 - `outerTangent(c1, r1, c2, r2, side)` gives the touch points of a line tangent to two circles
-- features: `union cut intersect fillet chamfer shell offset emboss translate rotate mirror scale`
+- features: `union cut intersect fillet chamfer shell offset emboss split translate rotate mirror scale`
 - `solid.emboss(profile, face, depth, { x, at })` wraps a sketch onto a face of any shape and thickens it along the face's normal, cutting when depth is negative and adding when positive; a cut through a wall needs a depth past it
 - the sketch is the face unrolled: x is distance along the surface in one parameter direction, then y in the other, so it is exact on a face that bends one way, such as a cylinder or a cone, and stretches slightly on one that bends both ways
 - the origin is the middle of the face's parameter range, moved by `at`; x follows the plane rule in the tangent plane there, snapped to the nearer parameter direction, and y is the normal cross x
@@ -85,7 +96,7 @@
 - `solid.offset(distance)` moves every face out, or in when negative, rounding edges as they grow; faces keep their names, and new round faces take the feature's; one that does not leave one valid solid is `BAD_SHAPE`
 - `solid.scale(sx, sy, sz, origin)` scales about origin, one factor scaling evenly; factors are positive, so flip with `mirror`; an uneven scale turns analytic faces into splines, but faces keep their names
 - structure: `part assembly port mate revolute slider named place`; `part` and `assembly` define factories, and each call makes one instance
-- a part's build returns a solid, `{ solid }`, or `{ bodies: { name: solid } }`; one solid is the body `body`; giving both or no bodies is an error, and a body that is not exactly one solid, and not split by its STEP instances, is `NOT_ONE_SOLID`
+- a part's build returns a solid, `{ solid }`, or `{ bodies: { name: solid } }`, and may add `surfaces: { name: surface }` to show them as sheets; a part of surfaces alone has no bodies and an empty shape; one solid is the body `body`; giving both, or neither bodies nor surfaces, is an error, and a body that is not exactly one solid, and not split by its STEP instances, is `NOT_ONE_SOLID`
 - a part's faces keep their feature names across bodies, so face ids do not name the body; `model.json` lists each part's `bodies` as `{ name, steps }`, the ids of the steps first reached from that body in build order, the body last
 - links: mates and joints join parts into one tree, growing from the ground, or else the first part; a closed loop is `OVER_CONSTRAINED`
 - ground: an assembly's `ground: mate(world, port)` fixes that part facing the world frame (origin, +z up, x along +X), with `gap` and `angle` as in a mate; only the entry's ground counts, and `world` anywhere else is `BAD_MATE`
@@ -254,6 +265,15 @@
 - every message sent with an image open, added, or with changed dims lists all the images of its file with their dims, as views of one object; sending saves the person's dims first, and needs no text when they changed
 - an update from the agent keeps the person's unsent edits
 
+## editing surfaces
+
+- `model.json` lists each part's `surfaces`: those it gives, `shown`, then those its features use, each with its name, source, net, degree, weights, and `editable`, per point whether its three numbers are written as numbers in the `surface(...)` call; a surface with no name of its own takes its key in `surfaces`, else `surface<n>`
+- the app draws a shown surface as a two-sided sheet, evaluated in `viewer/nurbs.js` the way the kernel builds it; `render` draws it too, untagged
+- a surface is a row under its part in the model tree; clicking the row, or a sheet, opens its control net, drawn over the model, and shows its source; clicking again or `Esc` closes it
+- a point the app can move is accent, a computed one grey; a point moves only in a part file's own view, not in an assembly
+- dragging a point moves it in the plane facing the camera, to 0.01; the surface follows live, a sheet in place and a used surface as a faint preview, and on release the server rewrites that point's numbers in the source, and the save rebuilds like any edit
+- Cmd/Ctrl+Z writes back the point's last value; a write that cannot land, because the net is not a literal or the file changed, shows in the banner and the point returns
+
 ## measuring
 
 - outside draw mode, a click picks a face, or an edge within a few pixels of the pointer; picking it again drops it, and empty space clears all, including a part or feature selected in the tree
@@ -340,3 +360,6 @@
 - 2026-11-29: build splines with given tangents without OCCT's end-tangent scaling bug
 - 2026-11-29: miter refused fillets where two selected edges meet at a corner
 - 2026-11-29: add `emboss`; accept `~1` for a split face's first piece
+- 2026-11-29: add control-net NURBS `surface`, `thicken` and `split`
+- 2026-11-29: parts show the surfaces they give as sheets; drag a surface's control points in the app, written back to the source
+- 2026-11-30: add `multiSection` surfaces with guides and tangent faces, and `onEdge`; a union that loses an input is `BAD_SHAPE`

@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  assembly, box, check, circle, closedSpline, cone, cylinder, edges, extrude, helix, importStep, knurl, loft, mate, minClearance, motion, noCollision, offset, onFace, outerTangent, part, path,
-  plane, polygon, port, railRevolve, rect, revolute, revolve, roundedRect, slider, sphere, spine, sweep, thread, world,
+  assembly, box, check, circle, closedSpline, cone, cylinder, edges, extrude, helix, importStep, knurl, loft, mate, minClearance, motion, multiSection, noCollision, offset, onEdge, onFace, outerTangent, part, path,
+  plane, polygon, port, railRevolve, rect, revolute, revolve, roundedRect, slider, sphere, spine, surface, sweep, thicken, thread, world,
 } from "../src/index.ts";
 import { build, CadError, getKernel, type KeptFeature, type PartStore } from "../src/eval.ts";
 import type { Vec3 } from "../src/lang.ts";
@@ -623,6 +623,165 @@ test("emboss wraps a sketch onto a curved face by distance along it", async () =
   const flare = loft([{ profile: circle(10), on: plane([0, 0, 0]) }, { profile: circle(14), on: plane([0, 0, 10]) }, { profile: circle(12), on: plane([0, 0, 20]) }]).named("l");
   await assert.rejects(build(part("P", () => flare.emboss(rect(40, 40), "l.side", -1))()), (e: CadError) => e.code === "BAD_PROFILE" && /extend the face/.test(e.hint ?? ""));
   assert.throws(() => tube.emboss(circle(1), "t.side", 0), /non-zero/);
+});
+
+// A 4 x 4 net over [-15, 15]^2 with its middle four points raised to `h`.
+const bump = (h: number, size = 15) => surface([0, 1, 2, 3].map((i) => [0, 1, 2, 3].map((j): Vec3 => [((i - 1.5) * 2 * size) / 3, ((j - 1.5) * 2 * size) / 3, i % 3 && j % 3 ? h : 0])));
+
+test("a control-net surface thickens into a solid with named skins and walls", async () => {
+  // A flat net is a plane, so its thickening is a box.
+  const flat = await facesOf(thicken(surface([[[0, 0, 0], [0, 10, 0]], [[10, 0, 0], [10, 10, 0]]]), 2).named("t"));
+  closeTo(flat.volume, 200, 1e-4);
+  closeTo(flat.bbox.max[2], 2, 1e-6);
+  assert.deepEqual(flat.faces.map((f) => f.id).sort(), ["t.bottom", "t.top", "t.u0", "t.u1", "t.v0", "t.v1"]);
+  const down = await facesOf(thicken(surface([[[0, 0, 0], [0, 10, 0]], [[10, 0, 0], [10, 10, 0]]]), -2).named("t"));
+  closeTo(down.bbox.min[2], -2, 1e-6);
+  // The net pulls the surface up without reaching its raised points.
+  const shell = await facesOf(thicken(bump(8), 1).named("s"));
+  assert.ok(shell.bbox.max[2] > 3 && shell.bbox.max[2] < 8, `top at ${shell.bbox.max[2]}`);
+  assert.equal(new Set(shell.faces.map((f) => f.id)).size, 6);
+  // A weight pulls harder toward its point.
+  const w = [0, 1, 2, 3].map((i) => [0, 1, 2, 3].map((j) => (i % 3 && j % 3 ? 4 : 1)));
+  assert.ok((await facesOf(thicken(surface(bump(8).net, { weights: w }), 1))).bbox.max[2] > shell.bbox.max[2]);
+  assert.throws(() => surface([[[0, 0, 0]]]), /2 x 2/);
+  assert.throws(() => surface(bump(1).net, { degree: 4 }), /degree 4/);
+  assert.throws(() => thicken(bump(1), 0), /non-zero/);
+});
+
+test("split trims a solid with a surface and names the new face after the feature", async () => {
+  const block = box(20, 20, 20).named("b").translate(0, 0, -10);
+  const below = await facesOf(block.split(bump(8, 20)).named("roof"));
+  const above = await facesOf(block.split(bump(8, 20), { keep: "above" }).named("roof"));
+  closeTo(below.volume + above.volume, 8000, 1e-3);
+  assert.ok(below.volume > 4000, "the bump is kept below");
+  assert.ok(below.faces.some((f) => f.id === "roof") && below.faces.some((f) => f.id === "b.bottom") && !below.faces.some((f) => f.id === "b.top"));
+  const fail = (f: () => ReturnType<typeof box>) => build(part("P", f)());
+  await assert.rejects(fail(() => block.split(bump(8, 5))), (e: CadError) => e.code === "BAD_SURFACE" && /reach past/.test(e.message));
+  const high = surface(bump(0, 20).net.map((r) => r.map(([x, y]): Vec3 => [x, y, 50])));
+  await assert.rejects(fail(() => block.split(high)), (e: CadError) => e.code === "BAD_SURFACE" && /nothing/.test(e.message));
+  await assert.rejects(fail(() => block.split(high, { keep: "above" })), (e: CadError) => e.code === "BAD_SURFACE" && /whole/.test(e.message));
+});
+
+test("a part shows the surfaces it gives, lists those its features use, and marks which points are numbers", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vibecad-net-"));
+  try {
+    const file = join(dir, "s.cad.ts");
+    writeFileSync(file, [
+      `import { part, surface, thicken } from ${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)};`,
+      "const h = 4;",
+      "const skin = surface([",
+      "  [[-10, -10, 0], [-10, 10, 0]], // a comment",
+      "  [[10, -10, h], [10, 10, 0]],",
+      "]);",
+      "export const both = part(\"Both\", () => ({ solid: thicken(skin, 1), surfaces: { skin } }))();",
+      "export const used = part(\"Used\", () => thicken(skin, 1))();",
+      "export const bare = part(\"Bare\", () => ({ surfaces: { skin } }))();",
+    ].join("\n"));
+    const m = await import(file);
+    const both = (await build(m.both)).model.parts[0]!;
+    assert.deepEqual(both.surfaces.map((f) => [f.name, f.shown]), [["skin", true]]);
+    assert.deepEqual(both.surfaces[0]!.editable, [[true, true], [false, true]]);
+    assert.equal(both.surfaces[0]!.src.line, 3);
+    assert.deepEqual((await build(m.used)).model.parts[0]!.surfaces.map((f) => [f.name, f.shown]), [["surface1", false]]);
+    const bare = (await build(m.bare)).model.parts[0]!;
+    assert.equal(bare.faces.length, 0);
+    assert.deepEqual(bare.bbox.size, [20, 20, 4]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const surfaceOf = async (s: ReturnType<typeof multiSection>) => (await build(part("S", () => ({ surfaces: { s } }))())).model.parts[0]!.surfaces[0]!;
+/** The point and unit normal of a built surface at u, v. */
+const evalNet = (s: Awaited<ReturnType<typeof surfaceOf>>, u: number, v: number) => {
+  const at = (a: number, b: number) => {
+    const bu = basis(s.knots![0], s.net.length, 3, a), bv = basis(s.knots![1], s.net[0]!.length, 3, b);
+    return [0, 1, 2].map((c) => s.net.reduce((t, r, i) => t + r.reduce((q, p, j) => q + bu[i]! * bv[j]! * p[c]!, 0), 0));
+  };
+  const e = 1e-5, slope = (p: number[], q: number[]) => p.map((x, i) => x - q[i]!);
+  const du = slope(at(Math.min(1, u + e), v), at(Math.max(0, u - e), v)), dv = slope(at(u, Math.min(1, v + e)), at(u, Math.max(0, v - e)));
+  const n = [du[1]! * dv[2]! - du[2]! * dv[1]!, du[2]! * dv[0]! - du[0]! * dv[2]!, du[0]! * dv[1]! - du[1]! * dv[0]!];
+  return { p: at(u, v), n: n.map((x) => x / Math.hypot(...n)) };
+};
+
+test("a multi-section surface runs through its sections and follows its guides", async () => {
+  // Straight sections and no guides make a flat sheet, whichever way each section is drawn.
+  const flat = multiSection([spine([0, 0, 0]).line([10, 0, 0]), spine([10, 10, 0]).line([0, 10, 0])]);
+  closeTo((await facesOf(thicken(flat, 2).named("t"))).volume, 200, 1e-4);
+  // The middle section is an arc, so the surface bulges to it.
+  const three = await surfaceOf(multiSection([spine([0, 0, 0]).line([10, 0, 0]), spine([0, 10, 0]).arc([5, 10, 3], [10, 10, 0]), spine([0, 20, 0]).line([10, 20, 0])]));
+  closeTo(evalNet(three, 0.5, 0.5).p[2]!, 3, 1e-3);
+  assert.ok(three.editable.flat().every((e) => !e));
+  // Guides bow the sides by 2 and 4; past their ends the sections are trimmed, corner and all.
+  const bowed = await surfaceOf(multiSection([
+    spine([-5, 0, 5]).line([-5, 0, 0]).line([15, 0, 0]), spine([0, 20, 0]).line([10, 20, 0]),
+  ], { guides: [spine([10, 0, 0]).arc([10, 10, 4], [10, 20, 0]), spine([0, 0, 0]).arc([0, 10, 2], [0, 20, 0])] }));
+  closeTo(evalNet(bowed, 0, 0.5).p[2]!, 2, 1e-3);
+  closeTo(evalNet(bowed, 1, 0.5).p[2]!, 4, 1e-3);
+  closeTo(evalNet(bowed, 0.5, 0.5).p[2]!, 3, 1e-3);
+  closeTo(evalNet(bowed, 0, 0).p[0]!, 0, 1e-3);
+});
+
+test("a multi-section surface leaves a curved shell smoothly, and joins it", async () => {
+  const R = 50, T = 2, Z = 15, r = Math.sqrt(R * R - Z * Z);
+  const on = (a: number, rr = r, z = Z): Vec3 => [rr * Math.cos(a), rr * Math.sin(a), z];
+  // A cone from the center cuts the rim square to the sphere.
+  const ring = box(200, 200, 30).cut(cone(0, 2 * r, 2 * Z).named("k"));
+  const dome = sphere(R).named("outer").cut(sphere(R - T).named("inner")).cut(box(200, 200, 200).translate(0, 0, -200).union(ring)).named("dome");
+  const rim = edges.between("outer.side", "k.side");
+  const tips = [on(-0.4, r + 14, -7), on(-0.05, r + 18, -9), on(0.3, r + 14, -7)] as const;
+  const end = spine(tips[0]).spline([tips[1], tips[2]]);
+  const guides = [spine(on(-0.5)).spline([on(-0.45, r + 6, 5), tips[0]]), spine(on(0.4)).spline([on(0.35, r + 6, 5), tips[2]])];
+  const skin = multiSection([onEdge(dome, rim, { tangent: "outer.side" }), end], { guides });
+  const s = await surfaceOf(skin);
+  // Along the rim it lies on the sphere, and its normal is the sphere's, outward.
+  for (const u of [0, 0.13, 0.5, 0.77, 1]) {
+    const { p, n } = evalNet(s, u, 0);
+    closeTo(Math.hypot(...p), R, 2e-4);
+    assert.ok(p.reduce((q, x, i) => q + (x / R) * n[i]!, 0) > Math.cos((0.1 * Math.PI) / 180), `normal at u = ${u}`);
+  }
+  const sleeve = thicken(skin, -T).named("sleeve");
+  const [a, b, joined] = [await facesOf(dome), await facesOf(sleeve), await facesOf(dome.union(sleeve))];
+  closeTo(joined.volume, a.volume + b.volume, 0.1);
+  // Below the equator a flat rim runs under the sleeve's wall, so they overlap. Above it, a wedge is left between them.
+  const flatRim = (z: number) => {
+    const host = sphere(R).named("outer").cut(sphere(R - T).named("inner")).cut(box(200, 200, 200).named("floor").translate(0, 0, z - 200));
+    const ends = [on(-0.4, r + 14, z - 22), on(-0.05, r + 18, z - 24), on(0.3, r + 14, z - 22)] as const;
+    const flap = multiSection([onEdge(host, edges.between("outer.side", "floor.top"), { tangent: "outer.side" }), spine(ends[0]).spline([ends[1], ends[2]])], {
+      guides: [spine(on(-0.5, r, z)).spline([on(-0.45, r + 6, z - 10), ends[0]]), spine(on(0.4, r, z)).spline([on(0.35, r + 6, z - 10), ends[2]])],
+    });
+    return { host, flap: thicken(flap, -T).named("flap") };
+  };
+  const under = flatRim(-Z), alone = (await facesOf(under.host)).volume;
+  const lapped = (await facesOf(under.host.union(under.flap))).volume;
+  assert.ok(lapped > alone + 2000 && lapped < alone + (await facesOf(under.flap)).volume, `joined to ${lapped}`);
+  const wedge = flatRim(Z);
+  await assert.rejects(build(part("P", () => wedge.host.union(wedge.flap))()), (e: CadError) => e.code === "NOT_ONE_SOLID" || e.code === "BAD_SHAPE");
+
+  const fails = (f: () => ReturnType<typeof multiSection>, message: RegExp) =>
+    assert.rejects(surfaceOf(f()), (e: CadError) => e.code === "BAD_SURFACE" && message.test(e.message));
+  await fails(() => multiSection([onEdge(dome, rim), end]), /closed/);
+  await fails(() => multiSection([onEdge(dome, rim), end], { guides: [guides[0]!, spine(on(0.4, r + 1)).line(tips[2])] }), /guide 2 misses section 1/);
+  await fails(() => multiSection([onEdge(dome, rim, { tangent: "outer.side" }), end], { guides: [guides[0]!, spine(on(0.4)).line(tips[2])] }), /degrees off/);
+  await fails(() => multiSection([onEdge(dome, rim, { tangent: "inner" }), end], { guides }), /no inner faces/);
+  await fails(() => multiSection([spine([0, 0, 0]).line([5, 0, 0]).line([5, 5, 0]), spine([0, 0, 9]).line([5, 5, 9])]), /90.0 degree corner/);
+  await fails(() => multiSection([spine([0, 0, 0]).line([5, 0, 0]), spine([0, 0, 0]).line([5, 5, 0])]), /touch/);
+  assert.throws(() => multiSection([end]), /at least 2/);
+  assert.throws(() => multiSection([end, end], { guides: [onEdge(dome, rim, { tangent: "outer" })] }), /only the first and last/);
+});
+
+import { basis } from "../viewer/nurbs.js";
+import { movePoint, netCoords } from "../src/net.ts";
+
+test("a net point is found and rewritten only where it is a number", () => {
+  const text = "const s = surface( /* net */ [\n  [[0, 0, 0], [1, 2, 3e1]],\n  [[.5, -1, 0], [a, 0, f(1, 2)]],\n], { degree: 1 });";
+  const net = netCoords(text, 1, 11)!;
+  assert.equal(net.length, 2);
+  assert.deepEqual(net[1]![1]!.map((c) => c && text.slice(c.start, c.end)), [null, "0", null]);
+  assert.equal(movePoint(text, 1, 11, 0, 1, [1.234, -0, 20]).split("\n")[1], "  [[0, 0, 0], [1.23, 0, 20]],");
+  assert.throws(() => movePoint(text, 1, 11, 1, 1, [0, 0, 0]), /computed in code/);
+  assert.throws(() => movePoint(text, 1, 11, 2, 0, [0, 0, 0]), /no point/);
+  assert.throws(() => movePoint("surface(net)", 1, 1, 0, 0, [0, 0, 0]), /not written as a literal/);
 });
 
 test("a spline reports bad input where it was written", () => {

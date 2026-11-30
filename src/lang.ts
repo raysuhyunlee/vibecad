@@ -405,9 +405,9 @@ let nextId = 1;
 let opCounts = new Map<string, number>();
 
 export type OpName =
-  | "box" | "cylinder" | "cone" | "sphere" | "knurl" | "thread" | "extrude" | "revolve" | "railRevolve" | "sweep" | "loft" | "importStep"
+  | "box" | "cylinder" | "cone" | "sphere" | "knurl" | "thread" | "extrude" | "revolve" | "railRevolve" | "sweep" | "loft" | "thicken" | "importStep"
   | "union" | "cut" | "intersect"
-  | "fillet" | "chamfer" | "shell" | "offset" | "emboss"
+  | "fillet" | "chamfer" | "shell" | "offset" | "emboss" | "split"
   | "translate" | "rotate" | "mirror" | "scale";
 
 /** An immutable graph node. Every method returns a new Solid. */
@@ -479,6 +479,15 @@ export class Solid {
   emboss(profile: Profile, face: string, depth: number, opts: { x?: Axis | Vec3; at?: Pt } = {}): Solid {
     if (!Number.isFinite(depth) || depth === 0) throw new Error(`emboss: depth must be a non-zero number, got ${depth}`);
     return new Solid("emboss", { profile, face, depth, ...(opts.x && { x: toVec(opts.x) }), ...(opts.at && { at: opts.at }) }, [this]);
+  }
+  /**
+   * Trims the solid with a surface, keeping the side against its normal, or along it with keep "above".
+   * The surface must reach past the solid, and every line along its mean normal must cross it once. The new face takes the feature's name.
+   */
+  split(surface: Surface, opts: { keep?: "below" | "above" } = {}): Solid {
+    const keep = opts.keep ?? "below";
+    if (keep !== "below" && keep !== "above") throw new Error(`split: keep must be "below" or "above", got ${keep}`);
+    return new Solid("split", { surface, keep }, [this, ...surface.inputs]);
   }
   translate(x: number, y: number, z: number): Solid {
     return new Solid("translate", { x, y, z }, [this]);
@@ -656,6 +665,113 @@ export function loft(sections: Array<{ profile: Profile; on: Plane | FaceRef }>,
   if (sections.length < 2) throw new Error(`loft: needs at least 2 sections, got ${sections.length}`);
   return new Solid("loft", { sections, ruled: opts.ruled ?? false }, sections.flatMap((s) => refInputs(s.on)));
 }
+/** A surface: a value that features such as thicken and split use. Its normal is u cross v. */
+export abstract class Surface {
+  readonly src: Src;
+  /** Its own name, else the part's key for it, else surface<n>. */
+  readonly name?: string;
+  constructor(src: Src, name?: string) {
+    this.src = src;
+    if (name !== undefined) this.name = name;
+  }
+  abstract named(name: string): Surface;
+  /** The solids it takes edges from. */
+  get inputs(): Solid[] {
+    return [];
+  }
+}
+/** A NURBS surface given by its control net. Rows run along u, columns along v. */
+export class NetSurface extends Surface {
+  readonly net: Vec3[][];
+  readonly degree: [number, number];
+  readonly weights?: number[][];
+  constructor(net: Vec3[][], degree: [number, number], weights: number[][] | undefined, src: Src, name?: string) {
+    super(src, name);
+    this.net = net;
+    this.degree = degree;
+    if (weights) this.weights = weights;
+  }
+  named(name: string): NetSurface {
+    return new NetSurface(this.net, this.degree, this.weights, this.src, name);
+  }
+  /** Only the geometry, so a feature's key does not change when the call moves. */
+  toJSON() {
+    return { net: this.net, degree: this.degree, ...(this.weights && { weights: this.weights }) };
+  }
+}
+/**
+ * A freeform surface from a grid of control points, net[i][j] with i along u and j along v. It passes through the four
+ * corner points and is pulled toward the others. degree is per direction, default cubic or less; weights pull harder.
+ * Written as a literal net in the call, its points can be dragged in the app.
+ */
+export function surface(net: Vec3[][], opts: { degree?: number | [number, number]; weights?: number[][] } = {}): NetSurface {
+  const rows = net.length, cols = net[0]?.length ?? 0;
+  if (rows < 2 || cols < 2) throw new Error(`surface: the net needs at least 2 x 2 points, got ${rows} x ${cols}`);
+  if (net.some((r) => r.length !== cols)) throw new Error("surface: every row of the net needs the same number of points");
+  if (net.flat().some((q) => q.length !== 3 || !q.every(Number.isFinite))) throw new Error("surface: every point needs three finite numbers");
+  const d = opts.degree ?? [Math.min(3, rows - 1), Math.min(3, cols - 1)];
+  const degree: [number, number] = typeof d === "number" ? [d, d] : d;
+  degree.forEach((g, i) => {
+    const n = i === 0 ? rows : cols;
+    if (!Number.isInteger(g) || g < 1 || g > n - 1) throw new Error(`surface: degree ${g} along ${"uv"[i]} needs an integer from 1 to ${n - 1}, one less than its points`);
+  });
+  const w = opts.weights;
+  if (w && (w.length !== rows || w.some((r) => r.length !== cols || r.some((x) => !(x > 0))))) {
+    throw new Error(`surface: weights need one positive number per point, ${rows} x ${cols}`);
+  }
+  return new NetSurface(net, degree, w, callerSrc());
+}
+/** A chain of a solid's edges, resolved when the model builds. */
+export interface EdgeRef {
+  solid: Solid;
+  edges: EdgeSel;
+  tangent?: string;
+}
+/**
+ * The selected edges of a solid, as a curve for multiSection. On the first or last section, `tangent` names the
+ * solid's faces along those edges that the surface leaves smoothly.
+ */
+export function onEdge(solid: Solid, sel: EdgeSel, opts: { tangent?: string } = {}): EdgeRef {
+  return { solid, edges: sel, ...(opts.tangent !== undefined && { tangent: opts.tangent }) };
+}
+/** A surface blended through section curves, following guide curves. Resolved when the model builds. */
+export class MultiSection extends Surface {
+  readonly sections: Array<Spine | EdgeRef>;
+  readonly guides: Array<Spine | EdgeRef>;
+  constructor(sections: Array<Spine | EdgeRef>, guides: Array<Spine | EdgeRef>, src: Src, name?: string) {
+    super(src, name);
+    this.sections = sections;
+    this.guides = guides;
+  }
+  named(name: string): MultiSection {
+    return new MultiSection(this.sections, this.guides, this.src, name);
+  }
+  override get inputs(): Solid[] {
+    return [...new Set([...this.sections, ...this.guides].flatMap((c) => (c instanceof Spine ? [] : [c.solid])))];
+  }
+  toJSON() {
+    return { sections: this.sections, guides: this.guides };
+  }
+}
+/**
+ * A smooth surface through two or more open curves in order, each a spine or onEdge. Guides are curves that cross every
+ * section; the surface follows them, and the outer two of several mark the part of each section it uses. u runs along
+ * the sections and v from the first to the last. With a tangent face, the normal agrees with that face's.
+ */
+export function multiSection(sections: Array<Spine | EdgeRef>, opts: { guides?: Array<Spine | EdgeRef> } = {}): MultiSection {
+  const guides = opts.guides ?? [];
+  if (sections.length < 2) throw new Error(`multiSection: needs at least 2 sections, got ${sections.length}`);
+  if ([...sections, ...guides].some((c) => c instanceof Spine && c.segments.length === 0)) throw new Error("multiSection: a spine has no segments");
+  if ([...sections.slice(1, -1), ...guides].some((c) => !(c instanceof Spine) && c.tangent !== undefined)) {
+    throw new Error("multiSection: only the first and last sections can have a tangent face");
+  }
+  return new MultiSection(sections, guides, callerSrc());
+}
+/** Thickens a surface into a solid along its normal, or against it when negative. Faces: top on the normal's side, bottom, and the edges u0 u1 v0 v1. */
+export function thicken(surface: Surface, thickness: number): Solid {
+  if (!Number.isFinite(thickness) || thickness === 0) throw new Error(`thicken: thickness must be a non-zero number, got ${thickness}`);
+  return new Solid("thicken", { surface, thickness }, surface.inputs);
+}
 /** Loads a STEP file, relative to the calling source file. Faces: face[i], in file order. */
 export function importStep(file: string): Solid {
   const src = callerSrc();
@@ -817,6 +933,8 @@ export class Instance<P extends string = string> {
   readonly src: Src;
   /** A part's bodies by name, each one solid with its own feature history; absent on an assembly. */
   readonly bodies?: Record<string, Solid>;
+  /** A part's surfaces shown as sheets, by name. */
+  readonly surfaces?: Record<string, Surface>;
   readonly ports: Record<string, PortDef | PortRef>;
   readonly children: Record<string, Instance>;
   readonly mates: MateDef[];
@@ -830,6 +948,7 @@ export class Instance<P extends string = string> {
     params: unknown;
     src: Src;
     bodies?: Record<string, Solid>;
+    surfaces?: Record<string, Surface>;
     ports?: Record<string, PortDef | PortRef>;
     children?: Record<string, Instance>;
     mates?: MateDef[];
@@ -843,6 +962,7 @@ export class Instance<P extends string = string> {
     this.params = init.params;
     this.src = init.src;
     if (init.bodies) this.bodies = init.bodies;
+    if (init.surfaces) this.surfaces = init.surfaces;
     this.ports = init.ports ?? {};
     this.children = init.children ?? {};
     this.mates = init.mates ?? [];
@@ -876,11 +996,16 @@ type Args<P> = {} extends P ? [params?: P] : [params: P];
 
 /** The name of a part's only body when it gives one `solid`. */
 export const BODY = "body";
-function bodiesOf(r: { solid?: Solid; bodies?: Record<string, Solid> }, typeName: string): Record<string, Solid> {
+function bodiesOf(r: { solid?: Solid; bodies?: Record<string, Solid>; surfaces?: Record<string, Surface> }, typeName: string): Record<string, Solid> {
   if (r.solid && r.bodies) throw new Error(`${typeName} gives both solid and bodies; give one`);
   if (r.solid) return { [BODY]: r.solid };
   const bodies = Object.entries(r.bodies ?? {});
-  if (!bodies.length) throw new Error(`${typeName} has no bodies; give solid or bodies`);
+  for (const [name, f] of Object.entries(r.surfaces ?? {})) {
+    if (!(f instanceof Surface)) throw new Error(`${typeName}'s surface "${name}" is not a surface`);
+  }
+  // A part of surfaces alone is a sketch of a shape, with no solid yet.
+  if (!bodies.length && Object.keys(r.surfaces ?? {}).length) return {};
+  if (!bodies.length) throw new Error(`${typeName} has no bodies; give solid, bodies or surfaces`);
   for (const [name, b] of bodies) {
     if (!(b instanceof Solid)) throw new Error(`${typeName}'s body "${name}" is not a solid`);
   }
@@ -890,7 +1015,7 @@ function bodiesOf(r: { solid?: Solid; bodies?: Record<string, Solid> }, typeName
 /** Defines a part factory. Params are its dimension interface; ports its connections. Each call makes one part. */
 export function part<P extends object, K extends string = never>(
   typeName: string,
-  build: (params: P) => Solid | ({ ports?: Record<K, PortDef>; checks?: CheckDef[] } & ({ solid: Solid } | { bodies: Record<string, Solid> })),
+  build: (params: P) => Solid | ({ ports?: Record<K, PortDef>; checks?: CheckDef[]; surfaces?: Record<string, Surface> } & ({ solid: Solid } | { bodies: Record<string, Solid> } | { surfaces: Record<string, Surface> })),
 ) {
   return (...args: Args<P>): Instance<K> => {
     const params = (args[0] ?? {}) as P;
@@ -903,6 +1028,7 @@ export function part<P extends object, K extends string = never>(
         ? new Instance<K>({ typeName, params, src, bodies: { [BODY]: r } })
         : new Instance<K>({
             typeName, params, src, bodies: bodiesOf(r, typeName),
+            ...(r.surfaces && { surfaces: r.surfaces }),
             ...(r.ports && { ports: r.ports }),
             ...(r.checks && { checks: r.checks }),
           });
@@ -922,6 +1048,7 @@ export function place<P extends string>(inst: Instance<P>): Instance<P> {
   const copy = new Instance<P>({
     typeName: inst.typeName, params: inst.params, src: callerSrc(),
     ...(inst.bodies && { bodies: inst.bodies }),
+    ...(inst.surfaces && { surfaces: inst.surfaces }),
     ports: inst.ports, children: inst.children, mates: inst.mates, joints: inst.joints, motions: inst.motions, checks: inst.checks,
     ...(inst.ground && { ground: inst.ground }),
   });

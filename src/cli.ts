@@ -166,6 +166,7 @@ function inputsOf(file: string, inst: Instance, steps: boolean): BuildInputs {
   };
   const parts = (i: Instance) => {
     Object.values(i.bodies ?? {}).forEach(walk);
+    Object.values(i.surfaces ?? {}).forEach((f) => f.inputs.forEach(walk));
     Object.values(i.children).forEach(parts);
   };
   parts(inst);

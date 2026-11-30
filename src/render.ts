@@ -6,6 +6,7 @@ import type { OcctKernel, ShapeHandle } from "occt-wasm";
 import type * as ViewsModule from "../node_modules/occt-wasm/dist/views.js";
 import type * as FontModule from "../node_modules/occt-wasm/dist/font5x7.js";
 import type { BuildOutput, MeshData } from "./eval.ts";
+import { sampleSurface } from "../viewer/nurbs.js";
 
 // The package does not export its layout or font. Using them keeps the views, gnomon and labels as the
 // kernel's own drawing had them, and the kernel version is pinned exactly.
@@ -304,7 +305,8 @@ function draw(k: OcctKernel, shape: ShapeHandle, meshes: MeshData[], faceBase: M
     }
     text(img, views.VIEW_LABEL[opts.views[view]!], t.pad + px, t.pad + py, 11, hex("#333"));
   });
-  const dims = views.dimensionsText(k, shape, (n) => Math.round(n * 100) / 100);
+  // A part of surfaces alone has no solid to measure.
+  const dims = k.getSubShapes(shape, "face").length ? views.dimensionsText(k, shape, (n) => Math.round(n * 100) / 100) : "surfaces";
   text(img, dims, layout.totalW / 2, layout.rows * o.height + 11, 11, hex("#444"), true);
   return { img, layout, ids };
 }
@@ -317,7 +319,28 @@ function faceBases(out: BuildOutput, part?: string) {
     faceBase.set(p.path, total);
     total += p.faces.length;
   }
-  return { parts, faceBase, meshes: out.meshes.filter((m) => !part || m.path === part) };
+  // Shown surfaces draw as sheets, each its own face after the parts' faces, so they take no tag.
+  const sheets = parts.flatMap((p) => (p.surfaces ?? []).filter((f) => f.shown)).map((f, i): MeshData => {
+    const path = `~sheet${i}`;
+    faceBase.set(path, total + i);
+    const { positions, indices } = sampleSurface(f);
+    return { path, positions, normals: gridNormals(positions, Math.sqrt(positions.length / 3)), indices: Uint32Array.from(indices), faceGroups: [0, indices.length / 3, 0] };
+  });
+  return { parts, faceBase, meshes: [...out.meshes.filter((m) => !part || m.path === part), ...sheets] };
+}
+/** Normals of a square grid of points, rows along u, by central differences. */
+function gridNormals(p: Float32Array, res: number) {
+  const out = new Float32Array(p.length);
+  const at = (a: number, b: number, k: number) => p[(Math.min(res - 1, Math.max(0, a)) * res + Math.min(res - 1, Math.max(0, b))) * 3 + k]!;
+  for (let a = 0; a < res; a++) {
+    for (let b = 0; b < res; b++) {
+      const du = [0, 1, 2].map((k) => at(a + 1, b, k) - at(a - 1, b, k)), dv = [0, 1, 2].map((k) => at(a, b + 1, k) - at(a, b - 1, k));
+      const n = [du[1]! * dv[2]! - du[2]! * dv[1]!, du[2]! * dv[0]! - du[0]! * dv[2]!, du[0]! * dv[1]! - du[1]! * dv[0]!];
+      const l = Math.hypot(...n) || 1;
+      out.set(n.map((v) => v / l), (a * res + b) * 3);
+    }
+  }
+  return out;
 }
 
 /** Draws front, top, right and iso views of the build, or of one part. */
