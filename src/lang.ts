@@ -83,11 +83,20 @@ export interface OpenProfile {
   curve: Segment[];
 }
 
+// Where each sketch or spine was drawn. Kept beside it, because what it holds is part of a feature's key.
+const drawnAt = new WeakMap<object, Src>();
+function drawn<T extends object>(sketch: T, src = callerSrc()): T {
+  drawnAt.set(sketch, src);
+  return sketch;
+}
+/** The line that drew a sketch or spine, if one of this library's functions did. */
+export const sketchSrc = (sketch: object): Src | undefined => drawnAt.get(sketch);
+
 /** A smooth closed outline through the points, with no seam. Its wall is "side". */
 export function closedSpline(points: Pt[]): Profile {
   if (points.length < 3) throw new Error(`closedSpline: needs at least 3 points, got ${points.length}`);
   checkSteps(points, "closedSpline");
-  return { segments: [{ t: "closedSpline", through: points }] };
+  return drawn({ segments: [{ t: "closedSpline", through: points }] });
 }
 /**
  * The outline moved outward by distance, or inward when it is negative, whichever way it was drawn.
@@ -95,7 +104,7 @@ export function closedSpline(points: Pt[]): Profile {
  */
 export function offset(profile: Profile, distance: number): Profile {
   if (!Number.isFinite(distance) || distance === 0) throw new Error(`offset: distance must be a non-zero number, got ${distance}`);
-  return { ...profile, offsets: [...(profile.offsets ?? []), distance] };
+  return drawn({ ...profile, offsets: [...(profile.offsets ?? []), distance] });
 }
 function checkSteps(points: Pt[], where: string) {
   points.forEach((p, i) => {
@@ -105,19 +114,19 @@ function checkSteps(points: Pt[], where: string) {
 }
 
 export function polygon(points: Pt[]): Profile {
-  return {
+  return drawn({
     segments: points.map((a, i) => ({ t: "line", a, b: points[(i + 1) % points.length]! })),
-  };
+  });
 }
 export function circle(r: number, c: Pt = [0, 0]): Profile {
-  return { segments: [{ t: "circle", c, r }] };
+  return drawn({ segments: [{ t: "circle", c, r }] });
 }
 export function rect(w: number, h: number): Profile {
   return polygon([[-w / 2, -h / 2], [w / 2, -h / 2], [w / 2, h / 2], [-w / 2, h / 2]]);
 }
 export function roundedRect(w: number, h: number, r: number): Profile {
   const x = w / 2, y = h / 2, q = Math.PI / 2;
-  return {
+  return drawn({
     segments: [
       { t: "line", a: [-x + r, -y], b: [x - r, -y] },
       { t: "arc", c: [x - r, -y + r], r, a0: -q, a1: 0 },
@@ -128,7 +137,7 @@ export function roundedRect(w: number, h: number, r: number): Profile {
       { t: "line", a: [-x, y - r], b: [-x, -y + r] },
       { t: "arc", c: [-x + r, -y + r], r, a0: 2 * q, a1: 3 * q },
     ],
-  };
+  });
 }
 
 // A path segment while building. An arc keeps its direction as a signed sweep.
@@ -232,6 +241,7 @@ function unit(v: Pt, where: string): Pt {
 
 /** Builds a closed outline, or an open curve, from lines, arcs and splines. Each step continues from the last point. */
 export class Path {
+  readonly #src = callerSrc();
   readonly #start: Pt;
   readonly #segs: PathSeg[] = [];
   /** Corner rounds, by the index of the segment after the corner. */
@@ -335,14 +345,14 @@ export class Path {
   close(): Profile {
     if (this.#segs.length === 0) throw new Error("path: close needs a segment before it");
     if (dist(this.#at, this.#start) >= TOL) this.line(this.#start);
-    return { segments: resolveRounds(this.#segs, this.#rounds) };
+    return drawn({ segments: resolveRounds(this.#segs, this.#rounds) }, this.#src);
   }
   /** Ends the path here as an open curve, for making a surface. */
   open(): OpenProfile {
     if (this.#segs.length === 0) throw new Error("path: open needs a segment before it");
     if (dist(this.#at, this.#start) < TOL) throw new Error(`path: an open path cannot end where it starts, at [${this.#start}]; use close()`);
     if (this.#rounds.has(this.#segs.length)) throw new Error(`path: no corner to round at [${this.#at}], the end of an open path`);
-    return { start: this.#start, curve: resolveRounds(this.#segs, this.#rounds) };
+    return drawn({ start: this.#start, curve: resolveRounds(this.#segs, this.#rounds) }, this.#src);
   }
 }
 
@@ -649,7 +659,7 @@ export class Spine {
 }
 /** Starts a spine at a point. See Spine. */
 export function spine(start: Vec3) {
-  return new Spine(start);
+  return drawn(new Spine(start));
 }
 export interface Helix {
   radius: number;
@@ -660,7 +670,7 @@ export interface Helix {
 /** A helix about +z, starting at [radius, 0, 0]. Right-handed unless left is set. */
 export function helix(radius: number, pitch: number, height: number, opts: { left?: boolean } = {}): Helix {
   if (!(radius > 0 && pitch > 0 && height > 0)) throw new Error("helix: radius, pitch and height must be positive");
-  return { radius, pitch, height, left: opts.left ?? false };
+  return drawn({ radius, pitch, height, left: opts.left ?? false });
 }
 /**
  * Sweeps a profile along a spine. The sketch's origin sits on the spine's start, with +z along the spine,

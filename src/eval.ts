@@ -6,7 +6,7 @@ import { netCoords } from "./net.ts";
 import { blendSections, FIT, meet, Track, type SectionSurface, type Support } from "./sections.ts";
 import { interpolateWithTangents, reversed, smoothPieces, type Nurbs } from "./spline.ts";
 import {
-  BODY, EdgeSel, Instance, isWorld, MultiSection, NetSurface, originOf, RailRevolveSurface, Solid, Spine, world,
+  BODY, EdgeSel, Instance, isWorld, MultiSection, NetSurface, originOf, RailRevolveSurface, sketchSrc, Solid, Spine, world,
   EASES, type CheckDef, type Ease, type EdgeRef, type FaceRef, type Helix, type JointDef, type KnurlPattern, type MateDef, type MotionDef, type OpenProfile, type Plane, type PortDef, type PortRef, type Profile, type Query, type Src, Surface, type Vec3,
 } from "./lang.ts";
 
@@ -34,11 +34,22 @@ export class CadError extends Error {
   }
 }
 
+/** A sketch or spine a feature or surface is made from, named by its role there, such as "profile" or "rail". */
+export interface SketchInfo {
+  name: string;
+  /** The line that drew it. */
+  src: Src;
+  /** Its curves, by index in the part's mesh `sketches`. */
+  at: number;
+}
 /** A surface of a part: shown as a sheet when the part gives it, else only used by its features. */
 export interface SurfaceInfo {
   name: string;
+  /** The function that made it. */
+  op: "surface" | "multiSection" | "railRevolveSurface";
+  sketches?: SketchInfo[];
   src: Src;
-  /** Absent, with degree and editable, for a surface of several faces; it has a mesh in its part's `sheets` when shown. */
+  /** Absent, with degree and editable, for a surface of several faces; it has a mesh in its part's `sheets`. */
   net?: Vec3[][];
   degree?: [number, number];
   weights?: number[][];
@@ -71,6 +82,9 @@ export interface StepInfo {
   dir?: Vec3;
   /** A translate's or rotate's own arguments, so the viewer can play the move. */
   move?: { by: Vec3 } | { origin: Vec3; axis: Vec3; degrees: number };
+  sketches?: SketchInfo[];
+  /** The surface it is made from or cut by, by index in the part's `surfaces`. */
+  surface?: number;
 }
 /** A body of a part and its features, the ids of steps first reached from it, in build order; the last is the body. */
 export interface BodyInfo {
@@ -141,8 +155,10 @@ export interface MeshData {
   faceGeom?: FaceGeom[];
   /** The solid's edges, for picking and measuring in the viewer. */
   edges?: EdgeGeom[];
-  /** The part's shown surfaces that have no control net. */
+  /** The part's surfaces that have no control net. */
   sheets?: SheetMesh[];
+  /** Each sketch as polylines, one per curve. */
+  sketches?: number[][][];
 }
 export interface SheetMesh {
   /** The surface's index in its part's `surfaces`. */
@@ -803,14 +819,10 @@ class Evaluator {
   /** The profile starts square to the spine's start, then rides along it. */
   sweep(n: Solid, p: Profile, s: Spine | Helix, x: Vec3 | undefined) {
     const k = this.k;
-    const spine = this.spineWire(s);
-    const first = k.getSubShapes(spine, "edge")[0]!;
-    const start = k.curveParameters(first).first;
-    const z = norm(tuple(k.curveTangent(first, start)));
-    if (x && Math.hypot(...cross(z, x)) < 1e-9) {
+    const spine = this.spineWire(s), on = this.sweepPlane(s, x);
+    if (x && Math.hypot(...cross(on.z as Vec3, x)) < 1e-9) {
       throw new CadError("BAD_PLANE", `x [${x}] is parallel to the start of the spine`, n.src, "Choose an x across the spine.");
     }
-    const on: Plane = { at: tuple(k.curvePointAtParam(first, start)), z, ...(x && { x }) };
     // Sweeps happen in the sketch's own frame, so the profile stays on XY and names work as in an extrude.
     const local = k.transform(spine, invert(frame(on.at, on.z, on.x)));
     // A helix has to turn its profile with it. Elsewhere the profile must not twist, and corners are mitered.
@@ -818,6 +830,61 @@ class Evaluator {
     const made = this.swept(n, p, ["start", "end"], (f) => k.sweepWithHistory(k.outerWire(f), local, [], HASH_BOUND, options));
     this.sound(n, made.shape, "The profile may be too big for the spine's bends, or the sweep may run into itself.");
     return this.onPlane(n, made, on);
+  }
+
+  /** Where a sweep's sketch lies, at the start of its spine. */
+  sweepPlane(s: Spine | Helix, x: Vec3 | undefined): Plane {
+    const k = this.k, first = k.getSubShapes(this.spineWire(s), "edge")[0]!, start = k.curveParameters(first).first;
+    return { at: tuple(k.curvePointAtParam(first, start)), z: norm(tuple(k.curveTangent(first, start))), ...(x && { x }) };
+  }
+
+  /** The sketches and spines a feature or surface is made from, as polylines in the part's frame. */
+  sketchesOf(of: Solid | Surface): Array<{ name: string; src: Src; curves: number[][] }> {
+    const k = this.k, a = (of instanceof Solid ? of.args : of) as any;
+    const where: Where = of instanceof Solid ? of : { op: "surface", src: of.src };
+    const lines = (edges: ShapeHandle[], place: (p: Vec3) => Vec3, least = 1) =>
+      edges.map((e) => polyline(k, e, Math.max(least, smoothSteps(k, e))).flatMap((p) => place(p).map(round)));
+    const on = (p: Plane | undefined) => {
+      const m = p && frame(p.at, p.z, p.x);
+      return (q: Vec3) => (m ? apply(m, q) : q);
+    };
+    const sketch = (name: string, p: Profile | OpenProfile, place: (q: Vec3) => Vec3, least?: number) => ({
+      name, src: sketchSrc(p) ?? of.src,
+      curves: lines("curve" in p ? this.segmentEdges({ segments: p.curve })
+        : k.getSubShapes(k.outerWire(this.face(where, p, this.segmentEdges(p))), "edge"), place, least),
+    });
+    const spine = (name: string, s: Spine | Helix) => ({
+      name, src: sketchSrc(s) ?? of.src, curves: lines(k.getSubShapes(this.spineWire(s), "edge"), (q) => q),
+    });
+    if (of instanceof MultiSection) {
+      // A section or guide taken from a solid's edges is not a sketch.
+      const all = (role: string, from: Array<Spine | EdgeRef>) =>
+        from.flatMap((c, i) => (c instanceof Spine ? [spine(`${role} ${i + 1}`, c)] : []));
+      return [...all("section", of.sections), ...all("guide", of.guides)];
+    }
+    if (of instanceof RailRevolveSurface || of instanceof Solid && of.op === "railRevolve") {
+      const place = on(this.sketchPlane(where, a.on));
+      // The section stands on +x, with its y up the axis.
+      return [sketch("section", a.section ?? a.profile, ([x, y]) => place([x, 0, y])), sketch("rail", a.rail, place)];
+    }
+    if (!(of instanceof Solid)) return [];
+    switch (of.op) {
+      case "extrude":
+      case "revolve":
+        return [sketch("profile", a.profile, on(this.sketchPlane(of, a.on)))];
+      case "sweep":
+        return [sketch("profile", a.profile, on(this.sweepPlane(a.spine, a.x))), spine("spine", a.spine)];
+      case "loft":
+        return a.sections.map((s: { profile: Profile; on: Plane | FaceRef }, i: number) =>
+          sketch(`section ${i + 1}`, s.profile, on(this.sketchPlane(of, s.on))));
+      case "emboss": {
+        // Drawn as it lies on the face, where even a line bends.
+        const wrap = this.unroll(of, this.namedFace(of, this.eval(of.inputs[0]!), a.face), a.face, a.x), [x, y] = a.at ?? [0, 0];
+        return [sketch("profile", a.profile, (q) => wrap.map(q[0] + x, q[1] + y), CURVE_SAMPLES)];
+      }
+      default:
+        return [];
+    }
   }
 
   /**
@@ -2334,6 +2401,7 @@ function placeMesh(m: MeshData, mat: Mat, path: string): MeshData {
         edges: s.edges.map((e) => [...move(new Float32Array(e), 1)].map(round)),
       })),
     }),
+    ...(m.sketches && { sketches: m.sketches.map((s) => s.map((c) => [...move(new Float32Array(c), 1)].map(round))) }),
   };
 }
 
@@ -2349,6 +2417,18 @@ function faceGeomOf(k: OcctKernel, f: ShapeHandle): FaceGeom {
   return { kind: s.kind };
 }
 /** Each edge once, skipping seams, which bound only one face, and degenerate edges; neither draws anything. */
+/** Steps that draw an edge smoothly: a spline through many points needs more. */
+function smoothSteps(k: OcctKernel, e: ShapeHandle): number {
+  const c = k.curveData(e);
+  return "bspline" in c && c.bspline ? 8 * (c.bspline.knots.length - 1) : 1;
+}
+/** Points along an edge, in at least `least` steps. */
+function polyline(k: OcctKernel, e: ShapeHandle, least = 1): Vec3[] {
+  const c = k.curveData(e);
+  const own = c.kind === "line" ? 1 : c.kind === "circle" ? Math.max(2, Math.ceil((c.last - c.first) / CIRCLE_STEP)) : CURVE_SAMPLES;
+  const n = Math.max(own, least);
+  return Array.from({ length: n + 1 }, (_, i) => tuple(k.curvePointAtParam(e, c.first + ((c.last - c.first) * i) / n)));
+}
 function edgesOf(k: OcctKernel, solid: ShapeHandle, open = false): EdgeGeom[] {
   const facesOf = new Map<number, Set<number>>();
   k.getSubShapes(solid, "face").forEach((f, i) => {
@@ -2366,9 +2446,7 @@ function edgesOf(k: OcctKernel, solid: ShapeHandle, open = false): EdgeGeom[] {
     const length = k.curveLength(e);
     if (length < 1e-7) continue;
     const c = k.curveData(e);
-    const n = c.kind === "line" ? 1 : c.kind === "circle" ? Math.max(2, Math.ceil((c.last - c.first) / CIRCLE_STEP)) : CURVE_SAMPLES;
-    const points: number[] = [];
-    for (let i = 0; i <= n; i++) points.push(...tuple(k.curvePointAtParam(e, c.first + ((c.last - c.first) * i) / n)).map(round));
+    const points = polyline(k, e, open ? smoothSteps(k, e) : 1).flatMap((p) => p.map(round));
     const edge: EdgeGeom = { kind: c.kind, length: round(length), points };
     if (c.kind === "circle") {
       Object.assign(edge, { center: tuple(c.center), axis: tuple(c.axis), x: tuple(c.xDirection), radius: c.radius, first: c.first, last: c.last });
@@ -2468,13 +2546,25 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
   for (const n of visit) if (n.args.surface instanceof Surface && !found.has(n.args.surface)) found.set(n.args.surface, undefined);
   let unnamed = 0;
   const sheets: SheetMesh[] = [];
+  const sketches: number[][][] = [];
+  const sketchInfo = (of: Solid | Surface): { sketches?: SketchInfo[] } => {
+    const made = ev.sketchesOf(of).map(({ name, src, curves }) => ({ name, src, at: sketches.push(curves) - 1 }));
+    return made.length ? { sketches: made } : {};
+  };
+  const surfaceList = [...found.keys()];
+  for (const n of visit) {
+    const step = steps.find((s) => s.id === n.id)!;
+    Object.assign(step, sketchInfo(n), n.args.surface instanceof Surface && { surface: surfaceList.indexOf(n.args.surface) });
+  }
   const surfaces: SurfaceInfo[] = [...found].map(([f, key], i) => {
-    const info = { name: f.name ?? key ?? `surface${++unnamed}`, src: f.src, shown: key !== undefined };
+    const info = {
+      name: f.name ?? key ?? `surface${++unnamed}`,
+      op: f instanceof RailRevolveSurface ? "railRevolveSurface" as const : f instanceof MultiSection ? "multiSection" as const : "surface" as const,
+      src: f.src, shown: key !== undefined, ...sketchInfo(f),
+    };
     if (f instanceof RailRevolveSurface) {
-      if (info.shown) {
-        const sheet = ev.surfaceShape(f), { positions, normals, indices } = toMesh(k, sheet, "", () => -1);
-        sheets.push({ surface: i, positions, normals, indices, edges: edgesOf(k, sheet, true).map((e) => e.points) });
-      }
+      const sheet = ev.surfaceShape(f), { positions, normals, indices } = toMesh(k, sheet, "", () => -1);
+      sheets.push({ surface: i, positions, normals, indices, edges: edgesOf(k, sheet, true).map((e) => e.points) });
       return info;
     }
     const { net, degree, weights, knots } = ev.netOf(f);
@@ -2494,6 +2584,7 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
       faceGeom: ev.faces(shape).map((f) => faceGeomOf(k, f)),
       edges: edgesOf(k, shape),
       ...(sheets.length && { sheets }),
+      ...(sketches.length && { sketches }),
     },
     ...(withSteps && { steps: stepMeshes }),
     shape,
@@ -2663,7 +2754,7 @@ function bboxOf(k: OcctKernel, s: ShapeHandle, surfaces: SurfaceInfo[] = [], she
     grow([b.xmax, b.ymax, b.zmax]);
   }
   for (const f of surfaces) if (f.shown) f.net?.flat().forEach(grow);
-  for (const { positions: p } of sheets) for (let i = 0; i < p.length; i += 3) grow([p[i]!, p[i + 1]!, p[i + 2]!]);
+  for (const { surface, positions: p } of sheets) if (surfaces[surface]!.shown) for (let i = 0; i < p.length; i += 3) grow([p[i]!, p[i + 1]!, p[i + 2]!]);
   if (lo[0] === Infinity) lo.fill(0), hi.fill(0);
   const min = lo.map(round) as Vec3, max = hi.map(round) as Vec3;
   return { min, max, size: [round(max[0] - min[0]), round(max[1] - min[1]), round(max[2] - min[2])] };

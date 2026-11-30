@@ -740,6 +740,56 @@ test("a rail revolve surface follows its plane or face, shows as a sheet, and sp
   assert.throws(() => path([0, 0]).line([1, 0]).round(0.1).open(), /end of an open path/);
 });
 
+test("each feature lists the sketches and surface it is made from, placed in the part", async () => {
+  const sketches = async (f: () => ReturnType<typeof box>) => {
+    const out = await build(part("P", f)());
+    const p = out.model.parts[0]!, curves = out.meshes[0]!.sketches ?? [];
+    const of = (o: { sketches?: Array<{ name: string; at: number }> }) =>
+      Object.fromEntries((o.sketches ?? []).map((s) => {
+        const at = curves[s.at]!.flat();
+        return [s.name, [0, 1, 2].map((d) => {
+          const v = at.filter((_, i) => i % 3 === d);
+          return [Math.min(...v), Math.max(...v)];
+        })];
+      }));
+    return { p, of, last: of(p.steps.at(-1)!) };
+  };
+  const near = (box: number[][] | undefined, want: number[][]) => want.forEach((r, d) => r.forEach((v, i) => closeTo(box![d]![i]!, v, 0.01)));
+  near((await sketches(() => extrude(rect(4, 2), 5, plane([0, 0, 7], "x", "y")))).last.profile, [[0, 0], [-2, 2], [6, 8]]);
+  // On a face, and offset: the outline as it is used.
+  near((await sketches(() => {
+    const base = box(10, 10, 5).named("base");
+    return base.union(extrude(offset(circle(2), 1), 3, onFace(base, "base.top")).named("post"));
+  }).then(({ p, of }) => of(p.steps.find((s) => s.name === "post")!))).profile, [[-3, 3], [-3, 3], [5, 5]]);
+  const swept = (await sketches(() => sweep(circle(1), spine([0, 0, 2]).line([10, 0, 2])))).last;
+  near(swept.profile, [[0, 0], [-1, 1], [1, 3]]);
+  near(swept.spine, [[0, 10], [0, 0], [2, 2]]);
+  const lofted = (await sketches(() => loft([{ profile: rect(4, 4), on: plane([0, 0, 0]) }, { profile: circle(1), on: plane([0, 0, 9]) }]))).last;
+  near(lofted["section 1"], [[-2, 2], [-2, 2], [0, 0]]);
+  near(lofted["section 2"], [[-1, 1], [-1, 1], [9, 9]]);
+  // A section stands on +x, for the solid and the surface alike.
+  const dome = path([0, 0]).line([30, 0]).spline([[24, 12], [0, 20]], { start: [0, 1], end: [-1, 0] }).close();
+  const solid = (await sketches(() => railRevolve(dome, circle(30), plane([0, 0, 5])))).last;
+  near(solid.section, [[0, 30], [0, 0], [5, 25]]);
+  near(solid.rail, [[-30, 30], [-30, 30], [5, 5]]);
+  const open = path([30, 0]).spline([[24, 12], [0, 20]], { start: [0, 1], end: [-1, 0] }).open();
+  const skin = await sketches(() => thicken(railRevolveSurface(open, circle(30), plane([0, 0, 5])).named("skin"), 1));
+  const step = skin.p.steps.at(-1)!, used = skin.p.surfaces[step.surface!]!;
+  assert.deepEqual([step.sketches, used.name, used.op, used.shown], [undefined, "skin", "railRevolveSurface", false]);
+  near(skin.of(used).section, [[0, 30], [0, 0], [5, 25]]);
+  // A surface that is only used does not grow the part's box beyond its solid.
+  closeTo(skin.p.bbox.max[2], 26, 1e-3);
+  // An embossed sketch lies on its face.
+  const embossed = (await sketches(() => cylinder(10, 20).named("c").emboss(rect(6, 4), "c.side", 1))).last;
+  assert.ok(Math.abs(embossed.profile![2]![1]! - embossed.profile![2]![0]! - 4) < 0.01);
+  // A sketch's source is the line that drew it, not the one that used it.
+  const here = Number(/core\.test\.ts:(\d+)/.exec(new Error().stack!)![1]);
+  const drawn = circle(3);
+  const made = await sketches(() => extrude(drawn, 2));
+  assert.equal(made.p.steps.at(-1)!.sketches![0]!.src.line, here + 1);
+  assert.equal(made.p.steps.at(-1)!.src.line, here + 2);
+});
+
 test("scale stretches along each axis and keeps face names", async () => {
   const even = await facesOf(cylinder(5, 10).named("c").scale(2));
   closeTo(even.volume, 8 * Math.PI * 250);

@@ -56,6 +56,7 @@ const sheetMaterial = new THREE.MeshStandardMaterial({
   polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
 });
 const sheetPreviewMaterial = new THREE.MeshBasicMaterial({ color: accent, transparent: true, opacity: 0.3, depthWrite: false, side: THREE.DoubleSide });
+const sketchMaterial = new LineMaterial({ color: accent, linewidth: EDGE_HIGHLIGHT_PX, depthTest: false, transparent: true });
 const netLineMaterial = new THREE.LineBasicMaterial({ color: accent, transparent: true, opacity: 0.7, depthTest: false });
 const netPointMaterial = new THREE.PointsMaterial({ size: 10, sizeAttenuation: false, vertexColors: true, depthTest: false, transparent: true });
 const NET_PX = 10; // how near the pointer a control point must be to grab it
@@ -99,6 +100,8 @@ let shownEntry = null; // the file the view last showed
 let sheets = []; // { path, surface, group, mesh }: shown surfaces of the model on screen
 let net = null; // the open control net: { key, path, surface, points, editable, group, lines, dots, preview }
 let netKey = null; // which surface's net is open, kept across rebuilds
+let peek = null; // the sketch, or surface with no net, on show: { key, object }
+let peekKey = null; // which one it is, kept across rebuilds
 let dragging = null; // { i, j, plane, before, moved }
 const netUndo = []; // { src, i, j, point }: moves of control points, newest last
 
@@ -148,13 +151,14 @@ async function loadModel() {
 
   for (const m of data.meshes.parts) {
     const info = model.parts.find((p) => p.path === m.path);
+    keyOwners(info);
     const geometry = geometryOf(m);
     const mesh = new THREE.Mesh(geometry, partMaterial);
     mesh.userData.path = m.path;
     const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 28), edgeMaterial);
     const part = {
       info, mesh, edges, geometry, groups: m.faceGroups, matrix: new THREE.Matrix4(),
-      faceGeom: m.faceGeom ?? [], edgeGeom: m.edges ?? [], sheets: m.sheets ?? [],
+      faceGeom: m.faceGeom ?? [], edgeGeom: m.edges ?? [], sheets: m.sheets ?? [], sketches: m.sketches ?? [],
     };
     bindPose(mesh, part.matrix);
     bindPose(edges, part.matrix);
@@ -174,6 +178,8 @@ async function loadModel() {
   dragging = null;
   net = null;
   openNet(netKey);
+  peek = null;
+  setPeek(peekKey);
   // The open net's numbers may have just been written, so its source shows as it is now.
   if (net) showSource(net.surface.src);
   applyPose();
@@ -206,6 +212,7 @@ function showView(file) {
   clearMeasure();
   selectedPart = hoveredPart = null;
   setPreview(null);
+  setPeek(null);
   dropOverlay(hoverOverlay);
   flashOverlays.forEach(dropOverlay);
   hoverOverlay = previous = null;
@@ -543,6 +550,7 @@ function openNet(key) {
   closeNetObjects();
   netKey = null;
   if (!key) return renderDesign();
+  setPeek(null);
   for (const [path, part] of parts) {
     const surface = (part.info.surfaces ?? []).find((s) => surfaceKey(s) === key);
     if (!surface?.net) continue;
@@ -572,11 +580,7 @@ function closeNetObjects() {
   net = null;
 }
 function toggleNet(path, surface) {
-  // With no net to open, its source is all there is to show.
-  if (!surface.net) {
-    openNet(null);
-    return showSource(surface.src);
-  }
+  if (!surface.net) return togglePeek(peekId(path, surface), surface.src);
   const key = surfaceKey(surface);
   openNet(netKey === key ? null : key);
   if (netKey) showSource(surface.src);
@@ -727,7 +731,7 @@ function worldAt(e) {
 
 /** The visible edge nearest the pointer, within EDGE_PX on screen. */
 function pickEdge(e) {
-  if (previewStep !== null) return null;
+  if (previewStep !== null || peek) return null;
   const r = stage.getBoundingClientRect();
   const mx = e.clientX - r.left, my = e.clientY - r.top;
   const a = new THREE.Vector3(), b = new THREE.Vector3(), sa = new THREE.Vector3(), sb = new THREE.Vector3();
@@ -993,9 +997,10 @@ canvas.addEventListener("pointerup", (e) => {
   if (sheet) return toggleNet(sheet.path, sheet.surface);
   toggleMeasure(hit);
   // Empty space also clears the tree selection.
-  if (!hit && (selectedPart !== null || previewStep !== null)) {
+  if (!hit && (selectedPart !== null || previewStep !== null || peek)) {
     selectedPart = null;
     setPreview(null);
+    setPeek(null);
     renderDesign();
   }
 });
@@ -1358,6 +1363,7 @@ function partRows() {
       if (e.target.closest(".twisty")) return toggleFold(p.path, solo);
       selectedPart = selectedPart === p.path ? null : p.path;
       setPreview(null);
+      setPeek(null);
       renderDesign();
     });
     b.title = p.path || p.type;
@@ -1370,7 +1376,7 @@ function partRows() {
     b.onpointerenter = () => setHoveredPart(p.path);
     b.onpointerleave = () => setHoveredPart(null);
     out.push(withPlay(b, p.path, "", p.steps.map((s) => s.id), p.type, depth));
-    if (open) out.push(...bodyRows(p, depth + 1), ...(p.surfaces ?? []).map((s) => surfaceRow(p.path, s, depth + 1)));
+    if (open) out.push(...bodyRows(p, depth + 1), ...(p.surfaces ?? []).filter((s) => s.shown).flatMap((s) => surfaceRows(p, s, depth + 1)));
   }
   return out;
 }
@@ -1384,14 +1390,26 @@ function bodyRows(p, depth) {
     b.setAttribute("aria-expanded", open);
     kindIcon(b, "i-body", "Body");
     b.insertAdjacentHTML("afterbegin", TWISTY);
-    return [withPlay(b, p.path, body.name, body.steps, body.name, depth), ...(open ? body.steps.map((id) => featureRow(p.path, byId.get(id), depth + 1)) : [])];
+    return [withPlay(b, p.path, body.name, body.steps, body.name, depth), ...(open ? body.steps.flatMap((id) => featureRows(p, byId.get(id), depth + 1)) : [])];
   });
 }
 /** An icon before a row's name that says what kind of thing it is. */
 function kindIcon(b, id, label) {
   b.querySelector(".name").insertAdjacentHTML("beforebegin", `<svg class="kind" role="img" aria-label="${label}"><title>${label}</title><use href="#${id}"/></svg>`);
 }
-const OP_ICONS = new Set(["box", "cylinder", "cone", "sphere", "knurl", "thread", "extrude", "revolve", "sweep", "loft", "union", "cut", "intersect", "fillet", "chamfer", "shell", "translate", "rotate", "mirror", "importStep"]);
+const opIcon = (op) => ($(`i-op-${op}`) ? `i-op-${op}` : "i-op-feature");
+/** A row that folds over what it is made from, if anything; with nothing to fold it keeps the space, so icons line up. */
+function foldRows(b, key, children) {
+  if (!children.length) {
+    b.insertAdjacentHTML("afterbegin", '<span class="twisty"></span>');
+    return [b];
+  }
+  const open = isOpen(key), act = b.onclick;
+  b.onclick = (e) => (e.target.closest(".twisty") ? toggleFold(key) : act(e));
+  b.setAttribute("aria-expanded", open);
+  b.insertAdjacentHTML("afterbegin", TWISTY);
+  return [b, ...(open ? children.flatMap((make) => make()) : [])];
+}
 /** A row with a button that plays its features in build order. */
 function withPlay(b, path, key, ids, label, depth) {
   const el = document.createElement("div");
@@ -1413,8 +1431,9 @@ function withPlay(b, path, key, ids, label, depth) {
   el.append(b, play);
   return el;
 }
-/** A feature: clicking shows the part as it was after it, with its source. */
-function featureRow(path, s, depth) {
+/** A feature over its surface and sketches: clicking shows the part as it was after it, with its source. */
+function featureRows(p, s, depth) {
+  const path = p.path;
   const current = previewStep === s.id && selectedPart === path;
   const b = row(s.name, "", current, () => {
     stopPlayback();
@@ -1424,17 +1443,33 @@ function featureRow(path, s, depth) {
     renderDesign();
   });
   b.title = s.op;
-  kindIcon(b, OP_ICONS.has(s.op) ? `i-op-${s.op}` : "i-op-feature", s.op);
+  kindIcon(b, opIcon(s.op), s.op);
   indent(b, depth);
-  return b;
+  return foldRows(b, peekId(path, s), [
+    ...(s.surface === undefined ? [] : [() => surfaceRows(p, p.surfaces[s.surface], depth + 1)]),
+    ...sketchRows(path, s, depth + 1),
+  ]);
 }
-/** A surface: clicking opens its control net to drag. */
-function surfaceRow(path, s, depth) {
-  const b = row(s.name, s.shown ? "" : "used", netKey === surfaceKey(s), () => toggleNet(path, s));
-  b.title = s.net ? "Surface: click to show its control net" : "Surface: click to show its source";
-  kindIcon(b, "i-surface", "Surface");
+/** A surface over its sketches: clicking opens its control net to drag, or shows it alone when it has none. */
+function surfaceRows(p, s, depth) {
+  const id = peekId(p.path, s);
+  const b = row(s.name, "", s.net ? netKey === surfaceKey(s) : peekKey === id, () => toggleNet(p.path, s));
+  b.title = s.net ? `${s.op}: click to show its control net` : s.op;
+  kindIcon(b, s.op === "surface" ? "i-surface" : opIcon(s.op), s.op);
   indent(b, depth);
-  return b;
+  return foldRows(b, id, sketchRows(p.path, s, depth + 1));
+}
+/** A row for each sketch or spine of a feature or surface: clicking shows it with the rest ghosted, and its source. */
+function sketchRows(path, owner, depth) {
+  return (owner.sketches ?? []).map((s) => () => {
+    const id = peekId(path, owner, s);
+    const b = row(s.name, "", peekKey === id, () => togglePeek(id, s.src));
+    b.title = "Sketch";
+    kindIcon(b, "i-sketch", "Sketch");
+    b.insertAdjacentHTML("afterbegin", '<span class="twisty"></span>');
+    indent(b, depth);
+    return [b];
+  });
 }
 function placeRow(path, type, depth) {
   const open = isOpen(path);
@@ -1470,8 +1505,71 @@ function renderDesign() {
     return el;
   }));
 }
+/** Gives each feature and surface a key that a rebuild keeps. Names can repeat, so a repeat is counted. */
+function keyOwners(info) {
+  const seen = new Map();
+  for (const [kind, owners] of [["step", info.steps], ["surface", info.surfaces ?? []]]) {
+    for (const o of owners) {
+      const name = `${kind}:${o.name}`, n = (seen.get(name) ?? 0) + 1;
+      seen.set(name, n);
+      o.key = `${name}~${n}`;
+    }
+  }
+}
+/** Names a feature or surface in the tree, or one of its sketches. */
+const peekId = (path, owner, sketch) => JSON.stringify([path, owner.key, ...(sketch ? [sketch.name] : [])]);
+/** Shows a sketch, or a surface with no net, over the ghosted model, if the model still has it. */
+function setPeek(key) {
+  if (peek) {
+    world.remove(peek.object);
+    disposeTree(peek.object);
+  }
+  peek = peekKey = null;
+  if (key) {
+    if (playing?.assembly) stopMotion();
+    setPreview(null);
+    if (netKey) openNet(null);
+    for (const [path, part] of parts) {
+      const object = peekObject(path, part, key);
+      if (!object) continue;
+      bindPose(object, part.matrix);
+      world.add(object);
+      peek = { key, object };
+      peekKey = key;
+      selectedPart = null;
+      break;
+    }
+  }
+  paintParts();
+}
+function peekObject(path, part, key) {
+  const surfaces = part.info.surfaces ?? [];
+  const i = surfaces.findIndex((s) => !s.net && peekId(path, s) === key);
+  if (i >= 0) return meshedSheet(part.sheets.find((s) => s.surface === i));
+  for (const owner of [...part.info.steps, ...surfaces]) {
+    const sketch = owner.sketches?.find((s) => peekId(path, owner, s) === key);
+    if (!sketch) continue;
+    const group = new THREE.Group();
+    for (const points of part.sketches[sketch.at]) {
+      const g = new LineGeometry();
+      g.setPositions(points);
+      const line = new Line2(g, sketchMaterial);
+      line.renderOrder = 5;
+      group.add(line);
+    }
+    return group;
+  }
+  return null;
+}
+function togglePeek(key, src) {
+  const open = peekKey !== key;
+  setPeek(open ? key : null);
+  if (open) showSource(src);
+  renderDesign();
+}
 /** Shows the part as it was at one step of its feature history. */
 function setPreview(id) {
+  if (id !== null) setPeek(null);
   if (id !== null && playing?.assembly) stopMotion();
   if (id === null) stopPlayback();
   previewStep = id;
@@ -1514,6 +1612,7 @@ const buildAfterEdgeMaterial = Object.assign(edgeMaterial.clone(), { clippingPla
 const buildBeforeEdgeMaterial = Object.assign(edgeMaterial.clone(), { clippingPlanes: buildBeforeMaterial.clippingPlanes });
 const liveToolMaterial = new THREE.MeshStandardMaterial({ color: 0xb4b8bf, transparent: true, opacity: 0.35, depthWrite: false });
 function startPlayback(path, key, ids) {
+  setPeek(null);
   stopMotion();
   stopPlayback();
   clearMeasure();
@@ -1630,12 +1729,12 @@ function setHoveredPart(path) {
   hoveredPart = path;
   paintParts();
 }
-/** Colors each part: ghosted around a step preview, else by selection and row hover. */
+/** Colors each part: ghosted around a step preview, sketch or surface, else by selection and row hover. */
 function paintParts() {
-  const previewing = previewStep !== null;
+  const previewing = previewStep !== null || peek !== null;
   for (const [path, p] of parts) {
     p.edges.visible = !previewing;
-    p.mesh.visible = !previewing || path !== selectedPart;
+    p.mesh.visible = previewStep === null || path !== selectedPart;
     p.mesh.material = previewing ? ghostMaterial
       : path === selectedPart ? selectedMaterial
       : hoveredPart !== null && (path === hoveredPart || path.startsWith(`${hoveredPart}/`)) ? hoverPartMaterial
@@ -2956,6 +3055,7 @@ addEventListener("keydown", (e) => {
     undoNetMove();
   }
   else if (e.key === "Escape") {
+    setPeek(null);
     openNet(null);
     clearRefs();
     clearMeasure();
