@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { AgentRunner, INTRO, claudeCatalog, codexCatalog, codexHistory, installedAgents, mergePath, missingAgent, onPath, pickAgent } from "../src/agent.ts";
+import { AgentRunner, INTRO, claudeCatalog, codexCatalog, codexHistory, appDirs, findOnPath, installedAgents, launch, mergePath, missingAgent, onPath, pickAgent, quote } from "../src/agent.ts";
 
 const bin = () => mkdtempSync(join(tmpdir(), "vibecad-path-"));
 
@@ -23,6 +24,51 @@ test("on Windows an agent is found through PATHEXT, as npm's .cmd shim", () => {
   writeFileSync(join(dir, "claude.cmd"), "@echo off\r\n");
   assert.equal(onPath("claude", { PATH: dir, PATHEXT: ".EXE;.CMD" }, "win32"), true);
   assert.equal(onPath("claude", { PATH: dir, PATHEXT: ".EXE" }, "win32"), false);
+});
+
+test("on Windows a PATH folder with a space is found, quoted or not", () => {
+  const dir = join(bin(), "John Doe", ".local", "bin");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "claude.exe"), "");
+  for (const PATH of [dir, `"${dir}"`]) {
+    assert.equal(findOnPath("claude", { PATH, PATHEXT: ".EXE;.CMD" }, "win32"), join(dir, "claude.exe"));
+  }
+});
+
+test("on Windows the folder of Claude's installer is searched without being on PATH", () => {
+  const home = join(bin(), "John Doe");
+  assert.deepEqual(appDirs("win32", {}, home), [join(home, ".local", "bin")]);
+});
+
+test("on Windows an .exe starts directly, and a .cmd shim through cmd.exe with escaped arguments", () => {
+  const dir = bin();
+  const env = { PATH: dir, PATHEXT: ".EXE;.CMD", ComSpec: "cmd.exe" };
+  const args = ["--allowedTools", 'Bash("C:/John Doe/v.exe" cli:*)'];
+  writeFileSync(join(dir, "claude.cmd"), "");
+  const shim = launch("claude", args, env, "win32");
+  assert.deepEqual([shim.file, shim.args.slice(0, 3), shim.verbatim], ["cmd.exe", ["/d", "/s", "/c"], true]);
+  // Undoing both of cmd.exe's passes leaves the argument quoted for the program.
+  const once = (s: string) => s.replace(/\^(.)/g, "$1");
+  assert.ok(once(once(shim.args[3]!)).endsWith(String.raw`"Bash(\"C:/John Doe/v.exe\" cli:*)""`));
+  writeFileSync(join(dir, "claude.exe"), "");
+  assert.deepEqual(launch("claude", args, env, "win32"), { file: join(dir, "claude.exe"), args, verbatim: false });
+});
+
+test("a real .cmd shim gets each argument whole", { skip: process.platform !== "win32" }, () => {
+  const dir = join(bin(), "John Doe");
+  mkdirSync(dir);
+  writeFileSync(join(dir, "echo.cjs"), "console.log(JSON.stringify(process.argv.slice(2)))");
+  writeFileSync(join(dir, "fake-agent.cmd"), `@echo off\r\n"${process.execPath}" "%~dp0echo.cjs" %*\r\n`);
+  const args = ["--allowedTools", 'Bash("C:/John Doe/v.exe" "C:/a & b/cli.ts":*)', "Read", 'model_reasoning_effort="high"', "end\\"];
+  const run = launch("fake-agent", args, { ...process.env, PATH: `"${dir}"` });
+  const out = spawnSync(run.file, run.args, { windowsVerbatimArguments: run.verbatim, encoding: "utf8" });
+  assert.deepEqual(JSON.parse(out.stdout), args, out.stderr);
+});
+
+test("paths for the agent's shell use slashes on Windows", () => {
+  assert.equal(quote("C:\\Vibecad\\cli.ts", "win32"), "C:/Vibecad/cli.ts");
+  assert.equal(quote("C:\\John Doe\\cli.ts", "win32"), '"C:/John Doe/cli.ts"');
+  assert.equal(quote("/a b/cli.ts", "darwin"), '"/a b/cli.ts"');
 });
 
 test("the setting wins while installed; else the first installed agent; else none", () => {

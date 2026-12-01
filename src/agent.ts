@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { accessSync, closeSync, constants, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { extname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
@@ -49,7 +49,11 @@ function short(input: unknown) {
   return String(o.command ?? o.file_path ?? o.path ?? o.pattern ?? "").replace(process.cwd() + "/", "").slice(0, 160);
 }
 
-const quote = (p: string) => (/\s/.test(p) ? JSON.stringify(p) : p);
+/** A path for the agent's shell. Git Bash eats unquoted backslashes, so Windows paths use slashes. */
+export function quote(p: string, platform = process.platform) {
+  const path = platform === "win32" ? p.replaceAll("\\", "/") : p;
+  return /\s/.test(path) ? JSON.stringify(path) : path;
+}
 /** In the desktop app the agent runs the CLI on the app's own Node, so it needs no Node of its own. */
 export function cliCommand() {
   if (!process.versions.electron) return `node ${quote(CLI)}`;
@@ -234,10 +238,8 @@ export function claudeCatalog(response: any, settings: any = readJson(join(homed
 function fetchClaudeCatalog(): Promise<Catalog> {
   return new Promise((done) => {
     const fallback = () => claudeCatalog({});
-    const child = spawn("claude", ["-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--strict-mcp-config", "--no-session-persistence"], {
-      shell: process.platform === "win32",
-      stdio: ["pipe", "pipe", "ignore"],
-    });
+    const { file, args, verbatim } = launch("claude", ["-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--strict-mcp-config", "--no-session-persistence"]);
+    const child = spawn(file, args, { windowsVerbatimArguments: verbatim, stdio: ["pipe", "pipe", "ignore"] });
     let finished = false;
     const finish = (c: Catalog) => {
       if (finished) return;
@@ -368,24 +370,46 @@ export const AGENT_INFO: Record<string, { name: string; install: string }> = {
 };
 const INSTALL: Record<string, string> = { claude: "Claude Code (claude)", codex: "Codex CLI (codex)" };
 
-/** Whether a command is on PATH, found the way a shell would. */
-export function onPath(cmd: string, env: NodeJS.ProcessEnv = process.env, platform = process.platform) {
+/** The file a command runs from PATH, found the way a shell would. */
+export function findOnPath(cmd: string, env: NodeJS.ProcessEnv = process.env, platform = process.platform): string | undefined {
   const win = platform === "win32";
-  const dirs = (env.PATH ?? env.Path ?? "").split(win ? ";" : ":").filter(Boolean);
+  // Windows allows quotes around a PATH folder, and people add them when it has a space.
+  const dirs = (env.PATH ?? env.Path ?? "").split(win ? ";" : ":").map((d) => (win ? d.replaceAll('"', "").trim() : d)).filter(Boolean);
   const exts = win ? (env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean) : [""];
-  return dirs.some((dir) =>
-    exts.some((ext) => {
+  for (const dir of dirs) {
+    for (const ext of exts) {
       try {
         // Windows names are case-blind, and npm writes its shims in lower case.
         const file = join(dir, cmd + ext.toLowerCase());
-        if (!statSync(file).isFile()) return false;
+        if (!statSync(file).isFile()) continue;
         if (!win) accessSync(file, constants.X_OK);
-        return true;
-      } catch {
-        return false;
-      }
-    }),
-  );
+        return file;
+      } catch {}
+    }
+  }
+  return undefined;
+}
+
+/** Whether a command is on PATH. */
+export const onPath = (cmd: string, env?: NodeJS.ProcessEnv, platform?: NodeJS.Platform) => findOnPath(cmd, env, platform) !== undefined;
+
+/**
+ * How to spawn a command so each argument arrives whole. On Windows an .exe starts directly; npm's .cmd
+ * shims need cmd.exe, which Node does not escape arguments for.
+ */
+export function launch(cmd: string, args: string[], env: NodeJS.ProcessEnv = process.env, platform = process.platform) {
+  const file = platform === "win32" ? findOnPath(cmd, env, platform) : undefined;
+  if (!file) return { file: cmd, args, verbatim: false };
+  if ([".exe", ".com"].includes(extname(file))) return { file, args, verbatim: false };
+  const caret = (s: string) => s.replace(/[()\][%!^"`<>&|;, *?]/g, "^$&");
+  const arg = (s: string) => {
+    // Backslashes double only before a quote, the added closing one included.
+    const quoted = `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+    // Twice, as the shim's %* is parsed a second time.
+    return caret(caret(quoted));
+  };
+  const line = [caret(file), ...args.map(arg)].join(" ");
+  return { file: env.ComSpec ?? "cmd.exe", args: ["/d", "/s", "/c", `"${line}"`], verbatim: true };
 }
 
 /** `current` with the folders of `fresh` it lacks added at the end, so what resolved before still does. */
@@ -429,19 +453,21 @@ export async function reloadPath() {
   process.env.PATH = mergePath(process.env.PATH ?? "", await freshPath());
 }
 
-/** Folders of agent CLIs that desktop apps bundle without adding them to PATH. */
-function appDirs(platform = process.platform, env = process.env): string[] {
+/** Folders of agent CLIs that are often missing from PATH: bundled by desktop apps, or Claude's own installer on Windows. */
+export function appDirs(platform = process.platform, env = process.env, home = homedir()): string[] {
   if (platform === "darwin") return ["/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin"];
-  if (platform !== "win32" || !env.LOCALAPPDATA) return [];
+  if (platform !== "win32") return [];
+  // Claude's installer only tells the person to add this folder. Listed before it exists, so `Check again` finds a new install.
+  const dirs = [join(home, ".local", "bin")];
+  if (!env.LOCALAPPDATA) return dirs;
   // The Codex app keeps codex.exe in one folder per build; the newest is current.
   const bin = join(env.LOCALAPPDATA, "OpenAI", "Codex", "bin");
   try {
     const builds = readdirSync(bin).map((d) => join(bin, d)).filter((d) => existsSync(join(d, "codex.exe")));
     builds.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
-    return builds.slice(0, 1);
-  } catch {
-    return [];
-  }
+    dirs.push(...builds.slice(0, 1));
+  } catch {}
+  return dirs;
 }
 // VIBECAD_APP_DIRS replaces the list; tests set it empty.
 const APP_DIRS = process.env.VIBECAD_APP_DIRS ?? appDirs().join(process.platform === "win32" ? ";" : ":");
@@ -538,15 +564,14 @@ export class AgentRunner {
     const adapter = this.adapter;
     const session = this.session();
     const { cmd, args, newSession } = adapter.command(session, this.model, this.effort);
-    // Checked first: on Windows a missing command only shows as cmd.exe's own message, in its local code page.
+    // Checked first, so a missing command is an error naming what to install.
     if (!onPath(cmd)) {
       onEvent({ kind: "error", text: missingAgent(cmd) });
       return Promise.resolve();
     }
     return new Promise((done) => {
-      // Windows launches npm-installed CLIs through .cmd shims, which need a shell.
-      // Arguments here are fixed flags and ids. The prompt goes through stdin.
-      const child = spawn(cmd, args, { shell: process.platform === "win32", stdio: ["pipe", "pipe", "pipe"] });
+      const run = launch(cmd, args);
+      const child = spawn(run.file, run.args, { windowsVerbatimArguments: run.verbatim, stdio: ["pipe", "pipe", "pipe"] });
       this.child = child;
       // Kept as bytes and decoded once, so a character split across chunks stays whole.
       let stderr = Buffer.alloc(0);

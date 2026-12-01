@@ -139,6 +139,7 @@
 - `~/.vibecad/config.json`, per user because the app starts before any project opens; read when the app starts
 - `agent` (unset), `model` (agent default), `effort` (agent default): the thinking level, as the agent names it
 - a codex bundled by a desktop app counts as on PATH, after the PATH folders: ChatGPT.app's on macOS, the Codex app's newest `%LOCALAPPDATA%\OpenAI\Codex\bin\<build>` on Windows
+- on Windows `~/.local/bin` also counts as on PATH, after the PATH folders, because Claude's installer does not add it; quotes around a PATH folder are ignored
 - at start, when `agent` is unset or not on PATH, the app writes the first of `claude`, `codex` on PATH to the file, dropping `model`; with none on PATH there is no agent, the file is left as it is, and a turn says how to install one
 - the chat's agent picker writes `agent`, keeping the other keys; a change of agent drops `model` and `effort`, which belong to one agent
 - the chat's model and thinking pickers write `model` and `effort`, Default dropping the key
@@ -261,6 +262,7 @@
 - codex's come from its cache `~/.codex/models_cache.json` by priority; the default model and level are the top-level `model` and `model_reasoning_effort` in `~/.codex/config.toml`, else the first model and that model's default level
 - with no agent on PATH the chat shows each agent's install command and `Check again`, which looks again without a restart and saves the agent it finds; it first adds to the app's PATH the folders of a fresh one, from the registry on Windows (installers change it without reaching running apps) and from the login shell elsewhere, never removing or reordering what is there; when that PATH cannot be read it logs the cause and asks for a restart
 - each turn first looks for the agent's CLI on PATH (with PATHEXT on Windows); a missing one is an error naming what to install, or the installed agent to set, never the shell's own message
+- on Windows an agent's `.exe` starts directly and a `.cmd` shim through cmd.exe with every argument escaped, so claude's permission rule arrives whole; vibecad's CLI command uses forward slashes there, as Git Bash eats unquoted backslashes
 - the first prompt points the agent at `AGENTS.md` and `docs/tutorial.md`
 - vibecad owns its sessions and never touches the person's open terminal sessions
 - one session per agent per git branch, in gitignored `.vibecad/sessions.json`
