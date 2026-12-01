@@ -13,6 +13,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # GitHub cannot filter tags by branch. Every other step and job waits for this, so nothing is released from outside main.
+      - name: Check the tag is on main
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "::error::$GITHUB_REF_NAME is not on main. Merge it into main and push main, then rerun this job."
+            exit 1
+          fi
       # What's New lists commit subjects since the previous tag as a draft to edit before publishing.
       - name: Create draft with download links and What's New
         run: |
