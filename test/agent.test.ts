@@ -8,7 +8,8 @@ import { AgentRunner, INTRO, claudeCatalog, codexCatalog, codexHistory, appDirs,
 
 const bin = () => mkdtempSync(join(tmpdir(), "vibecad-path-"));
 
-test("an agent is on PATH only as an executable file", () => {
+// Windows has no executable bit: there every file passes the check.
+test("an agent is on PATH only as an executable file", { skip: process.platform === "win32" }, () => {
   const dir = bin();
   writeFileSync(join(dir, "codex"), "#!/bin/sh\n");
   writeFileSync(join(dir, "claude"), "#!/bin/sh\n");
