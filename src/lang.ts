@@ -702,6 +702,37 @@ export abstract class Surface {
   get inputs(): Solid[] {
     return [];
   }
+  /** The surface with what lies inside the tools trimmed away. Its new edges are named by the tool faces that cut them. */
+  cut(...tools: Array<Solid | Solid[]>): SurfaceOp {
+    if (!tools.flat().length) throw new Error("cut: needs at least one tool solid");
+    return new SurfaceOp("cut", this, tools.flat(), callerSrc());
+  }
+  /** Surfaces that meet edge to edge, sewn into one sheet whose normal agrees with this one's. */
+  union(...others: Array<Surface | Surface[]>): SurfaceOp {
+    if (!others.flat().length) throw new Error("union: needs at least one other surface");
+    return new SurfaceOp("union", this, others.flat(), callerSrc());
+  }
+}
+/** A surface trimmed by solids or sewn to other surfaces. Resolved when the model builds. */
+export class SurfaceOp extends Surface {
+  readonly op: "cut" | "union";
+  readonly base: Surface;
+  readonly with: Array<Solid | Surface>;
+  constructor(op: "cut" | "union", base: Surface, others: Array<Solid | Surface>, src: Src, name?: string) {
+    super(src, name);
+    this.op = op;
+    this.base = base;
+    this.with = others;
+  }
+  named(name: string): SurfaceOp {
+    return new SurfaceOp(this.op, this.base, this.with, this.src, name);
+  }
+  override get inputs(): Solid[] {
+    return [...new Set([this.base, ...this.with].flatMap((x) => (x instanceof Solid ? [x] : x.inputs)))];
+  }
+  toJSON() {
+    return { op: this.op, base: this.base, name: this.base.name, with: this.with.map((x) => (x instanceof Solid ? x : { surface: x, name: x.name })) };
+  }
 }
 /** A NURBS surface given by its control net. Rows run along u, columns along v. */
 export class NetSurface extends Surface {
@@ -746,7 +777,7 @@ export function surface(net: Vec3[][], opts: { degree?: number | [number, number
 }
 /** A chain of a solid's edges, resolved when the model builds. */
 export interface EdgeRef {
-  solid: Solid;
+  solid: Solid | Surface;
   edges: EdgeSel;
   tangent?: string;
 }
@@ -754,7 +785,7 @@ export interface EdgeRef {
  * The selected edges of a solid, as a curve for multiSection. On the first or last section, `tangent` names the
  * solid's faces along those edges that the surface leaves smoothly.
  */
-export function onEdge(solid: Solid, sel: EdgeSel, opts: { tangent?: string } = {}): EdgeRef {
+export function onEdge(solid: Solid | Surface, sel: EdgeSel, opts: { tangent?: string } = {}): EdgeRef {
   return { solid, edges: sel, ...(opts.tangent !== undefined && { tangent: opts.tangent }) };
 }
 /** A surface blended through section curves, following guide curves. Resolved when the model builds. */
@@ -770,7 +801,7 @@ export class MultiSection extends Surface {
     return new MultiSection(this.sections, this.guides, this.src, name);
   }
   override get inputs(): Solid[] {
-    return [...new Set([...this.sections, ...this.guides].flatMap((c) => (c instanceof Spine ? [] : [c.solid])))];
+    return [...new Set([...this.sections, ...this.guides].flatMap((c) => (c instanceof Spine ? [] : c.solid instanceof Solid ? [c.solid] : c.solid.inputs)))];
   }
   toJSON() {
     return { sections: this.sections, guides: this.guides };

@@ -31,7 +31,7 @@ const Plate = part("Plate", (p: { hole: number }) => ({
 export default Plate({ hole: 3 });
 ```
 
-Sketch on a named face, sweep along a spine, loft through sections, wrap a sketch onto a curved face, shape freeform surfaces from a control net, or blend one through section and guide curves, tangent to a face. Click a surface in the model tree and drag its control points; the app writes them back to the source.
+Sketch on a named face, sweep along a spine, loft through sections, wrap a sketch onto a curved face, shape freeform surfaces from a control net, or blend one through section and guide curves, tangent to a face. Trim a surface with solids and sew surfaces into one sheet before thickening it. Click a surface in the model tree and drag its control points; the app writes them back to the source.
 
 ```ts
 const base = box(40, 20, 5).named("base");

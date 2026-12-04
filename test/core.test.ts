@@ -8,7 +8,7 @@ import {
   assembly, box, check, circle, closedSpline, cone, cylinder, edges, extrude, helix, importStep, knurl, loft, mate, minClearance, motion, multiSection, noCollision, offset, onEdge, onFace, outerTangent, part, path,
   plane, polygon, port, railRevolve, railRevolveSurface, rect, revolute, revolve, roundedRect, slider, sphere, spine, surface, sweep, thicken, thread, world,
 } from "../src/index.ts";
-import { build, CadError, getKernel, type KeptFeature, type PartStore } from "../src/eval.ts";
+import { build, CadError, getKernel, type KeptFeature, type PartResult, type PartStore } from "../src/eval.ts";
 import type { Vec3 } from "../src/lang.ts";
 import { renderLabeled } from "../src/render.ts";
 
@@ -1452,4 +1452,26 @@ test("a part's bodies each list their own features, and a body must be one solid
   assert.ok(p.faces.some((f) => f.id === "post.top") && p.faces.some((f) => f.id === "base.top"));
   const split = part("Split", () => box(4, 4, 1).union(box(4, 4, 1).translate(10, 0, 0)));
   await assert.rejects(build(split()), (e: CadError) => e.code === "NOT_ONE_SOLID");
+});
+
+test("a surface trims with solids, joins an eave off its new edge, and thickens as one", async () => {
+  const R = 50, Z = 15, r = Math.sqrt(R * R - Z * Z);
+  const on = (a: number, rr = r, z = Z): Vec3 => [rr * Math.cos(a), rr * Math.sin(a), z];
+  const dome = railRevolveSurface(path([R, 0]).arc([0, 0], [0, R], true).open(), circle(R)).named("dome");
+  const ring = box(200, 200, 40).translate(0, 0, -20).cut(cylinder(r, 50).named("k").translate(0, 0, -25)).named("ring");
+  const cap = dome.cut(ring);
+  const tips = [on(-0.4, r + 14, -7), on(-0.05, r + 18, -9), on(0.3, r + 14, -7)] as const;
+  const eave = multiSection([onEdge(cap, edges.between("dome", "k.side"), { tangent: "dome" }), spine(tips[0]).spline([tips[1], tips[2]])], {
+    guides: [spine(on(-0.5)).spline([on(-0.45, r + 6, 5), tips[0]]), spine(on(0.4)).spline([on(0.35, r + 6, 5), tips[2]])],
+  }).named("eave");
+  const [alone, flap, joined] = (await Promise.all([thicken(cap, -2), thicken(eave, -2), thicken(cap.union(eave), -2).named("t")].map(facesOf))) as [PartResult, PartResult, PartResult];
+  closeTo(joined.volume, alone.volume + flap.volume, 1);
+  const ids = new Set(joined.faces.map((f) => f.name));
+  for (const id of ["t.top.dome", "t.bottom.dome", "t.top.eave", "t.bottom.eave", "t.wall.eave"]) assert.ok(ids.has(id), `${id} in ${[...ids]}`);
+
+  const fails = (s: Parameters<typeof thicken>[0], message: RegExp) =>
+    assert.rejects(facesOf(thicken(s, -2)), (e: CadError) => e.code === "BAD_SURFACE" && message.test(e.message));
+  await fails(dome.cut(box(5, 5, 5).translate(0, 0, 200)), /removed nothing/);
+  await fails(cap.union(surface([[[0, 0, 90], [0, 10, 90]], [[10, 0, 90], [10, 10, 90]]])), /one sheet/);
+  assert.throws(() => dome.cut(), /at least one/);
 });

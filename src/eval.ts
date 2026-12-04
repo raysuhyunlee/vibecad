@@ -6,7 +6,7 @@ import { netCoords } from "./net.ts";
 import { blendSections, FIT, meet, Track, type SectionSurface, type Support } from "./sections.ts";
 import { interpolatePeriodic, interpolateWithTangents, reversed, smoothPieces, type Nurbs } from "./spline.ts";
 import {
-  BODY, EdgeSel, Instance, isWorld, MultiSection, NetSurface, originOf, RailRevolveSurface, sketchSrc, Solid, Spine, world,
+  BODY, EdgeSel, Instance, isWorld, MultiSection, NetSurface, originOf, RailRevolveSurface, sketchSrc, Solid, Spine, SurfaceOp, world,
   EASES, type CheckDef, type Ease, type EdgeRef, type FaceRef, type Helix, type JointDef, type KnurlPattern, type MateDef, type MotionDef, type OpenProfile, type Plane, type PortDef, type PortRef, type Profile, type Query, type Src, Surface, type Vec3,
 } from "./lang.ts";
 
@@ -46,7 +46,7 @@ export interface SketchInfo {
 export interface SurfaceInfo {
   name: string;
   /** The function that made it. */
-  op: "surface" | "multiSection" | "railRevolveSurface";
+  op: "surface" | "multiSection" | "railRevolveSurface" | "cut" | "union";
   sketches?: SketchInfo[];
   src: Src;
   /** Absent, with degree and editable, for a surface of several faces; it has a mesh in its part's `sheets`. */
@@ -229,6 +229,16 @@ interface Evaluated {
   shape: ShapeHandle;
   tags: Map<number, Tag>;
 }
+/** Faces by name, as a solid or a surface has them, and a trimmed surface's open edges by the tool face that cut them. */
+interface Named {
+  tags: Map<number, { name: string }>;
+  rims?: Map<number, string>;
+}
+/** A surface as faces with names: one face, or a shell or compound of several. */
+interface SurfaceFaces extends Named {
+  shape: ShapeHandle;
+  rims: Map<number, string>;
+}
 
 /** Shapes to add to a concave corner or remove from a convex one. */
 interface FilletTool {
@@ -279,6 +289,7 @@ class Evaluator {
   readonly keys = new Map<Solid, string>();
   readonly sectionNets = new Map<Surface, SectionSurface>();
   readonly sheets = new Map<Surface, Sheet>();
+  readonly surfaceFaces = new Map<Surface, SurfaceFaces>();
   constructor(k: OcctKernel) {
     this.k = k;
   }
@@ -1128,9 +1139,14 @@ class Evaluator {
     }), closed);
   }
 
+  /** The solid or surface an onEdge takes edges from, with its faces' names. */
+  refShape(ref: EdgeRef): Named & { shape: ShapeHandle } {
+    return ref.solid instanceof Solid ? this.eval(ref.solid) : this.surfaceOf(ref.solid);
+  }
+
   /** The chains that selected edges make, each with its edges in order. */
   chains(where: Where, ref: EdgeRef) {
-    const k = this.k, e = this.eval(ref.solid);
+    const k = this.k, e = this.refShape(ref);
     const left = this.selectEdges(where, e.shape, e, ref.edges).map((edge) => {
       const { first, last } = k.curveParameters(edge);
       return { e: edge, a: tuple(k.curvePointAtParam(edge, first)), b: tuple(k.curvePointAtParam(edge, last)) };
@@ -1187,7 +1203,7 @@ class Evaluator {
     const supportOf = (i: number): Support | undefined => {
       const ref = s.sections[i]!, { track, edges } = sections[i]!;
       if (ref instanceof Spine || ref.tangent === undefined) return undefined;
-      const e = this.eval(ref.solid);
+      const e = this.refShape(ref);
       const faces = this.selectFaces(where, e.shape, e, [ref.tangent]);
       const beside = edges.map((edge) => faces.filter((f) => k.getSubShapes(f, "edge").some((x) => k.isSame(x, edge))));
       const faceAt = (at: number) => {
@@ -1295,7 +1311,110 @@ class Evaluator {
 
   /** A surface as the kernel uses it: a face, or a shell of faces for a rail revolve. */
   surfaceShape(surface: Surface): ShapeHandle {
+    if (surface instanceof SurfaceOp) return this.surfaceOf(surface).shape;
     return surface instanceof RailRevolveSurface ? this.railSheet(surface).shape : this.netFace(surface);
+  }
+
+  /**
+   * A surface's faces with names: a net's face takes the surface's name, a rail revolve's faces add their section
+   * segment's, as in skin.shoulder, and a cut or union keeps the names of the faces it came from.
+   */
+  surfaceOf(s: Surface): SurfaceFaces {
+    let made = this.surfaceFaces.get(s);
+    if (!made) this.surfaceFaces.set(s, (made = s instanceof SurfaceOp ? this.surfaceOp(s) : this.leafFaces(s)));
+    return made;
+  }
+
+  leafFaces(s: Surface): SurfaceFaces {
+    const shape = this.surfaceShape(s), name = s.name ?? "surface";
+    const tags = new Map<number, { name: string }>();
+    if (s instanceof RailRevolveSurface) {
+      const { segOf } = this.railSheet(s), { curve } = s.section;
+      for (const f of this.faces(shape)) {
+        const seg = segOf.get(this.hash(f))!, own = curve[seg]!.name;
+        tags.set(this.hash(f), { name: own !== undefined ? `${name}.${own}` : curve.length > 1 ? `${name}[${seg}]` : name });
+      }
+    } else tags.set(this.hash(shape), { name });
+    return { shape, tags, rims: new Map() };
+  }
+
+  /** A shape's edges that bound only one of its faces, leaving out edges of no length. */
+  openEdges(shape: ShapeHandle): ShapeHandle[] {
+    const k = this.k, count = new Map<number, { e: ShapeHandle; n: number }>();
+    for (const f of this.faces(shape)) {
+      for (const e of k.getSubShapes(f, "edge")) {
+        const h = this.hash(e), c = count.get(h);
+        if (c) c.n++;
+        else count.set(h, { e, n: 1 });
+      }
+    }
+    return [...count.values()].filter((c) => c.n === 1 && k.curveLength(c.e) > 1e-7).map((c) => c.e);
+  }
+
+  /** The faces of a new shape, each named after the face of the old ones that holds a point inside it. */
+  renamed(shape: ShapeHandle, from: SurfaceFaces[]): Map<number, { name: string }> {
+    const k = this.k, old = from.flatMap((x) => this.faces(x.shape).map((f) => ({ f, name: x.tags.get(this.hash(f))!.name })));
+    return new Map(this.faces(shape).map((f) => {
+      const at = k.makeVertex(...this.pointOn(f));
+      return [this.hash(f), { name: old.reduce((a, b) => (k.distanceBetween(b.f, at) < k.distanceBetween(a.f, at) ? b : a)).name }];
+    }));
+  }
+
+  /** Names the shape's open edges that lie on one of the named faces or edges given, by that face or edge's name. */
+  rimsOf(shape: ShapeHandle, on: Array<{ s: ShapeHandle; name: string }>, tol: number): Map<number, string> {
+    const k = this.k, rims = new Map<number, string>();
+    for (const e of this.openEdges(shape)) {
+      const { first, last } = k.curveParameters(e);
+      const at = [0.25, 0.5, 0.75].map((t) => k.makeVertex(...tuple(k.curvePointAtParam(e, first + (last - first) * t))));
+      const hit = on.find((x) => at.every((p) => k.distanceBetween(x.s, p) < tol));
+      if (hit) rims.set(this.hash(e), hit.name);
+    }
+    return rims;
+  }
+
+  /** The faces of several shapes, sewn where they meet into as few shells as they make. */
+  sewn(faces: ShapeHandle[], tol: number): ShapeHandle[] {
+    return this.k.getSubShapes(this.k.sew(faces, tol), "shell");
+  }
+
+  surfaceOp(s: SurfaceOp): SurfaceFaces {
+    const k = this.k, base = this.surfaceOf(s.base);
+    const rimsIn = (x: SurfaceFaces) => this.openEdges(x.shape).flatMap((e) => {
+      const name = x.rims.get(this.hash(e));
+      return name === undefined ? [] : [{ s: e, name }];
+    });
+    if (s.op === "cut") {
+      const tools = s.with.map((t) => this.eval(t as Solid));
+      const ev = k.booleanOp(BooleanOp.Cut, [base.shape], tools.map((t) => t.shape), { inputFaceHashes: [...base.tags.keys()], hashUpperBound: HASH_BOUND });
+      const pieces = this.faces(ev.result);
+      const area = (x: ShapeHandle[]) => x.reduce((a, f) => a + k.getSurfaceArea(f), 0), before = area(this.faces(base.shape));
+      if (!pieces.length || before - area(pieces) < 1e-9 * before) {
+        throw new CadError("BAD_SURFACE", `cut ${pieces.length ? "removed nothing" : "removed the whole surface"}`, s.src, "The tools should cross the surface.");
+      }
+      const shells = this.sewn(pieces, 1e-6);
+      const shape = shells.length === 1 ? shells[0]! : k.makeCompound(shells.length ? shells : pieces);
+      const toolFaces = tools.flatMap((t) => this.faces(t.shape).map((f) => ({ s: f, name: t.tags.get(this.hash(f))!.name })));
+      return { shape, tags: this.renamed(shape, [base]), rims: this.rimsOf(shape, [...rimsIn(base), ...toolFaces], 1e-5) };
+    }
+    const all = [base, ...s.with.map((x) => this.surfaceOf(x as Surface))];
+    // A fitted surface misses the edge it leaves by up to FIT.
+    const shells = this.sewn(all.flatMap((x) => this.faces(x.shape)), 10 * FIT);
+    const count = all.reduce((n, x) => n + this.faces(x.shape).length, 0);
+    if (shells.length !== 1 || this.faces(shells[0]!).length !== count) {
+      throw new CadError("BAD_SURFACE", "the surfaces do not join into one sheet", s.src,
+        "Surfaces join only where they share an edge, such as a multiSection from onEdge of the other surface.");
+    }
+    let shape = shells[0]!;
+    // Sewing makes the faces' sides agree, but can turn them all over; the first surface keeps its own.
+    const f = this.faces(base.shape)[0]!, p = this.pointOn(f);
+    const near = this.faces(shape).reduce((a, b) => (k.distanceBetween(b, k.makeVertex(...p)) < k.distanceBetween(a, k.makeVertex(...p)) ? b : a));
+    if (dot(this.normalAt(near, p), this.normalAt(f, p)) < 0) shape = k.reverseShape(shape);
+    return { shape, tags: this.renamed(shape, all), rims: this.rimsOf(shape, all.flatMap(rimsIn), 10 * FIT) };
+  }
+
+  /** The surfaces a surface is made from, itself if it is not a cut or union. */
+  leaves(s: Surface): Surface[] {
+    return s instanceof SurfaceOp ? [s.base, ...s.with].flatMap((x) => (x instanceof Surface ? this.leaves(x) : [])) : [s];
   }
 
   /** A face over a whole NURBS surface, which is clamped, so it runs from corner to corner. */
@@ -1330,8 +1449,13 @@ class Evaluator {
       const angle = Math.atan2(Math.hypot(...cross(a, b)), dot(a, b)) / DEG;
       if (angle > worst.angle) worst = { angle, at };
     };
-    if (surface instanceof RailRevolveSurface) {
-      for (const tip of this.railSheet(surface).tips) if (tip.angle > worst.angle) worst = tip;
+    if (!(surface instanceof NetSurface || surface instanceof MultiSection)) {
+      // Creases inside the surfaces it is made from count where they are still part of it.
+      const op = surface instanceof SurfaceOp;
+      for (const leaf of this.leaves(surface)) {
+        const inside = leaf instanceof RailRevolveSurface ? this.railSheet(leaf).tips : this.netCreases(leaf);
+        for (const c of inside) if (c.angle > worst.angle && (!op || k.distanceBetween(shape, k.makeVertex(...c.at)) < 1e-6)) worst = c;
+      }
       const edges = new Map<number, { e: ShapeHandle; faces: ShapeHandle[] }>();
       for (const f of this.faces(shape)) {
         for (const e of k.getSubShapes(f, "edge")) {
@@ -1360,6 +1484,13 @@ class Evaluator {
       }
       return worst;
     }
+    return this.netCreases(surface).reduce((a, b) => (b.angle > a.angle ? b : a), worst);
+  }
+
+  /** The bends at a net's knots that can hold a kink. */
+  netCreases(surface: Surface): Crease[] {
+    const k = this.k, shape = this.netFace(surface), out: Crease[] = [];
+    const meet = (a: Vec3, b: Vec3, at: Vec3) => out.push({ angle: Math.atan2(Math.hypot(...cross(a, b)), dot(a, b)) / DEG, at });
     const s = this.netOf(surface), counts = [s.net.length, s.net[0]!.length];
     this.netKnots(s).forEach(({ knots, mults }, d) => {
       const n = 4 * counts[1 - d]!;
@@ -1373,7 +1504,7 @@ class Evaluator {
         }
       }
     });
-    return worst;
+    return out;
   }
 
   /** Thickening has no history, so faces are named by where they lie: the surface, the far skin, and a wall per net edge. */
@@ -1395,6 +1526,7 @@ class Evaluator {
     }
     this.sound(n, shape, "The thickness may be more than the surface's tightest bend, against the normal for a negative thickness. Use a smaller thickness or a gentler surface.");
     if (s instanceof RailRevolveSurface) return this.withoutOffsets(n, this.tagSheet(n, shape, s, thickness));
+    if (s instanceof SurfaceOp) return this.withoutOffsets(n, this.tagShell(n, shape, s, thickness));
     const at = (u: number, v: number) => k.makeVertex(...tuple(k.pointOnSurface(f, u, v)));
     const walls: Array<[string, ShapeHandle]> = [["u0", at(0, 0.5)], ["u1", at(1, 0.5)], ["v0", at(0.5, 0)], ["v1", at(0.5, 1)]];
     const own = thickness > 0 ? "bottom" : "top", far = thickness > 0 ? "top" : "bottom";
@@ -1478,12 +1610,36 @@ class Evaluator {
     return { shape, tags };
   }
 
+  /**
+   * Names a thickened cut or union by the surface's faces: each own face is top or bottom followed by its name, a far
+   * face takes the name of the own face nearest it, and a wall takes the name of the own face it rises from.
+   */
+  tagShell(n: Solid, shape: ShapeHandle, s: SurfaceOp, thickness: number): Evaluated {
+    const k = this.k, sheet = this.surfaceOf(s);
+    const own = thickness > 0 ? "bottom" : "top", far = thickness > 0 ? "top" : "bottom";
+    const mine = this.faces(sheet.shape), nameOf = (f: ShapeHandle) => sheet.tags.get(this.hash(f))!.name;
+    const edgeOwner = new Map<number, ShapeHandle>();
+    for (const f of mine) for (const e of k.getSubShapes(f, "edge")) if (k.curveLength(e) > 1e-7) edgeOwner.set(this.hash(e), f);
+    const tags = new Map<number, Tag>();
+    for (const face of this.faces(shape)) {
+      const h = this.hash(face), at = k.makeVertex(...this.pointOn(face));
+      let name: string;
+      if (sheet.tags.has(h)) name = `${own}.${sheet.tags.get(h)!.name}`;
+      else {
+        const shared = k.getSubShapes(face, "edge").map((e) => edgeOwner.get(this.hash(e))).find((f) => f !== undefined);
+        name = shared ? `wall.${nameOf(shared)}` : `${far}.${nameOf(mine.reduce((a, b) => (k.distanceBetween(b, at) < k.distanceBetween(a, at) ? b : a)))}`;
+      }
+      tags.set(h, { name: `${n.name}.${name}`, node: n });
+    }
+    return { shape, tags };
+  }
+
   /** Cuts away the prism of the surface swept along its mean normal, to the far side of the solid. */
   split(n: Solid, host: Evaluated, s: Surface, keep: "below" | "above"): Evaluated {
     const k = this.k, f = this.surfaceShape(s);
     const solid = this.singleSolid(n, host);
     let normal: Vec3 = [0, 0, 0];
-    if (s instanceof RailRevolveSurface) {
+    if (!(s instanceof NetSurface || s instanceof MultiSection)) {
       const faces = this.faces(f).map((x) => this.triangles(x).map((t) => t.area));
       const area = faces.flat().reduce((t, a) => t + Math.hypot(...a), 0);
       normal = faces.flat().reduce(add, normal);
@@ -2039,7 +2195,7 @@ class Evaluator {
     return k.makeFace(wire);
   }
 
-  selectFaces(n: Where, shape: ShapeHandle, e: Evaluated, names: string[]) {
+  selectFaces(n: Where, shape: ShapeHandle, e: Named, names: string[]) {
     const fs = this.faces(shape);
     const out = fs.filter((f) => {
       const t = e.tags.get(this.hash(f));
@@ -2049,7 +2205,7 @@ class Evaluator {
     return out;
   }
 
-  selectEdges(n: Where, solid: ShapeHandle, e: Evaluated, sel: EdgeSel) {
+  selectEdges(n: Where, solid: ShapeHandle, e: Named, sel: EdgeSel) {
     const k = this.k;
     const edgeFaces = new Map<number, string[]>();
     for (const f of this.faces(solid)) {
@@ -2059,6 +2215,8 @@ class Evaluator {
         edgeFaces.set(h, [...(edgeFaces.get(h) ?? []), name]);
       }
     }
+    // A trimmed surface's edge lies beside the tool face that cut it.
+    for (const [h, name] of e.rims ?? []) edgeFaces.set(h, [...(edgeFaces.get(h) ?? []), name]);
     const seen = new Set<number>();
     const out = k.getSubShapes(solid, "edge").filter((edge) => {
       const h = this.hash(edge);
@@ -2081,7 +2239,7 @@ class Evaluator {
     return out;
   }
 
-  noMatch(n: Where, what: string, e: Evaluated) {
+  noMatch(n: Where, what: string, e: Named) {
     const names = [...new Set([...e.tags.values()].map((t) => t.name))].sort();
     return new CadError(
       "EMPTY_SELECTION",
@@ -2624,10 +2782,10 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
   const surfaces: SurfaceInfo[] = [...found].map(([f, key], i) => {
     const info = {
       name: f.name ?? key ?? `surface${++unnamed}`,
-      op: f instanceof RailRevolveSurface ? "railRevolveSurface" as const : f instanceof MultiSection ? "multiSection" as const : "surface" as const,
+      op: f instanceof SurfaceOp ? f.op : f instanceof RailRevolveSurface ? "railRevolveSurface" as const : f instanceof MultiSection ? "multiSection" as const : "surface" as const,
       src: f.src, shown: key !== undefined, ...sketchInfo(f),
     };
-    if (f instanceof RailRevolveSurface) {
+    if (f instanceof RailRevolveSurface || f instanceof SurfaceOp) {
       const sheet = ev.surfaceShape(f), { positions, normals, indices } = toMesh(k, sheet, "", () => -1);
       sheets.push({ surface: i, positions, normals, indices, edges: edgesOf(k, sheet, true).map((e) => e.points) });
       return info;
