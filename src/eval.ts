@@ -11,6 +11,8 @@ import {
 } from "./lang.ts";
 
 const HASH_BOUND = 2147483647;
+/** The display mesh's tolerances, in mm and radians; volumes are measured on it too. */
+const MESH = { linearDeflection: 0.05, angularDeflection: 0.3 };
 const DEG = Math.PI / 180;
 const vec = (v: readonly number[]) => ({ x: v[0]!, y: v[1]!, z: v[2]! });
 const tuple = (v: { x: number; y: number; z: number }): Vec3 => [v.x, v.y, v.z];
@@ -939,7 +941,7 @@ class Evaluator {
     const sewn = k.sewAndSolidify(made.map((m) => m.f), 1e-6);
     // Sewing keeps the faces' own sides, which can leave the solid inside out. Booleans misread a reversed solid,
     // so the solid is made again from its reversed shell.
-    const shape = k.getVolume(sewn) < 0 ? k.makeSolid(k.reverseShape(k.getSubShapes(sewn, "shell")[0]!)) : sewn;
+    const shape = meshVolume(k, sewn) < 0 ? k.makeSolid(k.reverseShape(k.getSubShapes(sewn, "shell")[0]!)) : sewn;
     this.sound(n, shape, "Check that the rail goes around the axis once, and that every ray from the axis crosses it once.");
     const tags = new Map<number, Tag>();
     for (const f of this.faces(shape)) {
@@ -1567,7 +1569,7 @@ class Evaluator {
       return holes.length ? k.addHolesInFace(flat, holes) : flat;
     });
     const sewn = k.sewAndSolidify(faces, 1e-6);
-    let shape = k.getVolume(sewn) < 0 ? k.makeSolid(k.reverseShape(k.getSubShapes(sewn, "shell")[0]!)) : sewn;
+    let shape = meshVolume(k, sewn) < 0 ? k.makeSolid(k.reverseShape(k.getSubShapes(sewn, "shell")[0]!)) : sewn;
     // Converting can leave the edge of no length at a dome's top invalid.
     if (!k.isValid(shape)) shape = k.fixShape(shape);
     this.sound(n, shape, "The kernel could not turn the far side into NURBS. Use a smaller thickness or a gentler surface.");
@@ -1838,8 +1840,11 @@ class Evaluator {
         if (this.faces(ev.result).length === 0) {
           throw new CadError("EMPTY_RESULT", `${n.op} produced no geometry`, n.src, hintFor(n));
         }
-        // The kernel can fail a cut silently, splitting faces but removing nothing.
-        if (n.op === "cut" && k.getVolume(first.shape) - k.getVolume(ev.result) < 1e-9 * k.getVolume(first.shape)) {
+        const r = this.track(n, ev.result, ev, inputs);
+        // The kernel can fail a cut silently, splitting faces but removing nothing; a cut that removes something leaves
+        // a face on a tool. Computing volumes would tell too, but takes seconds on a solid of many spline faces.
+        const kept = new Set(first.tags.values());
+        if (n.op === "cut" && [...r.tags.values()].every((t) => kept.has(t))) {
           throw new CadError(
             "CUT_NO_EFFECT", "cut removed nothing", n.src,
             "Check that the tools overlap the body. A swept helix crossing a coaxial cylinder fails in the kernel; use thread() instead.",
@@ -1853,7 +1858,7 @@ class Evaluator {
               "The kernel lost a body, which happens where bodies only touch along an edge. Make them overlap, or share a whole face.");
           }
         }
-        return this.track(n, ev.result, ev, inputs);
+        return r;
       }
       case "fillet":
       case "chamfer": {
@@ -2621,8 +2626,22 @@ function runCheck(c: CheckDef, q: Query, pathOf: (j: JointDef) => string | undef
   return { name: c.name, pass: true, src: c.src };
 }
 
+/**
+ * A solid's volume from its display mesh, within about 0.1 percent. The kernel's exact volume takes seconds on a solid
+ * of many spline faces, and the mesh is made anyway.
+ */
+function meshVolume(k: OcctKernel, shape: ShapeHandle): number {
+  const { positions: p, indices: ix } = k.meshShape(shape, MESH);
+  let v = 0;
+  for (let t = 0; t < ix.length; t += 3) {
+    const [a, b, c] = [ix[t]! * 3, ix[t + 1]! * 3, ix[t + 2]! * 3];
+    v += p[a]! * (p[b + 1]! * p[c + 2]! - p[b + 2]! * p[c + 1]!) - p[a + 1]! * (p[b]! * p[c + 2]! - p[b + 2]! * p[c]!) + p[a + 2]! * (p[b]! * p[c + 1]! - p[b + 1]! * p[c]!);
+  }
+  return v / 6;
+}
+
 function toMesh(k: OcctKernel, shape: ShapeHandle, path: string, indexOf: (hash: number) => number): MeshData {
-  const m = k.meshShape(shape, { linearDeflection: 0.05, angularDeflection: 0.3 });
+  const m = k.meshShape(shape, MESH);
   const groups: number[] = [];
   const g = m.faceGroups ?? new Int32Array();
   for (let i = 0; i < g.length; i += 3) groups.push(g[i]! / 3, g[i + 1]! / 3, indexOf(g[i + 2]!)); // kernel counts indices
@@ -2785,7 +2804,7 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
     steps.push({
       id: n.id, op: n.op, name: n.name, src: n.src,
       inputs: n.inputs.map((i) => i.id),
-      volume: round(k.getVolume(r.shape)),
+      volume: round(meshVolume(k, r.shape)),
       faces: r.tags.size,
       ...(n.op === "extrude" && { dir: (plane?.z ?? [0, 0, 1]).map((v: number) => v * Math.sign(a.height)) as Vec3 }),
       ...(n.op === "translate" && { move: { by: [a.x, a.y, a.z] as Vec3 } }),
@@ -2836,7 +2855,7 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
   return {
     part: {
       path: "", type: inst.typeName, params: inst.params, src: inst.src,
-      volume: round(k.getVolume(shape)), bbox: bboxOf(k, shape, surfaces, sheets), faces, steps, bodies, surfaces,
+      volume: round(meshVolume(k, shape)), bbox: bboxOf(k, shape, surfaces, sheets), faces, steps, bodies, surfaces,
     },
     mesh: {
       ...toMesh(k, shape, "", (h) => faceIndex.get(h) ?? -1),

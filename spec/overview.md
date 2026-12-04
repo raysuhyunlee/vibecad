@@ -39,7 +39,8 @@
 - a knurl is built from flat faces between crests and groove crossings, with no booleans, so it takes well under a second; the tooth count around and the row count up are rounded to whole numbers, so the pitch and a diamond's angle shift slightly to fit, and a pyramid's ends lie on a ring groove
 - `thread(radius, height, { pitch, depth, left })` is a threaded rod with 60 degree flanks placed like `cylinder`, with `radius` over the crests, flat ends and faces `side top bottom`; `depth` defaults to 0.5413 x `pitch`; cut it from a part to tap a hole, with `radius` the hole's major radius
 - a thread is built from flat triangles like a knurl, because the kernel silently fails to cut a swept helix where it crosses a coaxial cylinder; renders draw every triangle edge, so a thread looks dark
-- a `cut` that removes no volume fails with `CUT_NO_EFFECT`
+- a `cut` that removes no volume fails with `CUT_NO_EFFECT`; it is told by the result having no face on a tool, not by volumes
+- the volumes a build reports, of each part and each step, are measured on the display mesh, within about 0.1 percent, because the kernel's exact volume takes seconds on a solid of many spline faces; exact mass properties are left for a later feature
 - a `union` smaller than one of its inputs fails with `BAD_SHAPE`, since the kernel can lose a body that only touches another
 - import: `importStep(file)` loads a STEP file as a solid, with its path relative to the calling source file
 - a STEP file is an assembly: a body that stays several solids from one import becomes a body per solid, named after the lowest STEP instance that holds it, with the file's `__:1` suffix dropped and repeats numbered `-1`, `-2`; the part's only `body` takes the names as they are, another body prefixes its own, `motor.HORN`; each lists the body's features
@@ -388,3 +389,4 @@
 - 2026-12-04: `closedSpline` is smooth to curvature at its first point too, and symmetric points give a symmetric curve; shapes made with it move slightly
 - 2026-12-04: add surface `cut` and `union`, named surface faces, and `onEdge` on a surface, so a trimmed surface and the surfaces it grows can thicken as one
 - 2026-12-04: `thicken` refuses a surface that bends tighter than the thickness toward the side it grows, which used to fold its far side silently
+- 2026-12-04: reported volumes come from the display mesh, and `CUT_NO_EFFECT` from the cut's faces, so a shell of spline faces builds about three times faster

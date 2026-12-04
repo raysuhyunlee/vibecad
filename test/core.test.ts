@@ -8,9 +8,19 @@ import {
   assembly, box, check, circle, closedSpline, cone, cylinder, edges, extrude, helix, importStep, knurl, loft, mate, minClearance, motion, multiSection, noCollision, offset, onEdge, onFace, outerTangent, part, path,
   plane, polygon, port, railRevolve, railRevolveSurface, rect, revolute, revolve, roundedRect, slider, sphere, spine, surface, sweep, thicken, thread, world,
 } from "../src/index.ts";
-import { build, CadError, getKernel, type KeptFeature, type PartResult, type PartStore } from "../src/eval.ts";
+import { build as buildModel, CadError, getKernel, type KeptFeature, type PartResult, type PartStore } from "../src/eval.ts";
 import type { Vec3 } from "../src/lang.ts";
 import { renderLabeled } from "../src/render.ts";
+
+/** Builds, with each part's volume exact: a build reports it from the mesh, and these tests measure geometry by it. */
+const build: typeof buildModel = async (...args) => {
+  const out = await buildModel(...args), k = await getKernel();
+  for (const p of out.model.parts) {
+    const shape = out.shapes.get(p.path);
+    if (shape && k.getSubShapes(shape, "solid").length) p.volume = k.getVolume(shape);
+  }
+  return out;
+};
 
 const plate = part("Plate", (p: { hole?: number }) =>
   box(40, 20, 5).named("base").cut(cylinder(p.hole ?? 2, 10).named("bore").translate(0, 0, -1)),
@@ -22,7 +32,7 @@ test("faces keep their names through booleans, and point at source", async () =>
   const bore = faces.find((f) => f.id === "bore.side");
   assert.equal(bore?.surface, "cylinder");
   assert.match(bore!.src.file, /core\.test\.ts$/);
-  assert.equal(bore!.src.line, 16);
+  assert.equal(bore!.src.line, 26);
   assert.ok(faces.find((f) => f.id === "base.top"));
   assert.equal(new Set(faces.map((f) => f.id)).size, faces.length);
 });
