@@ -1573,11 +1573,17 @@ class Evaluator {
     // Converting can leave the edge of no length at a dome's top invalid.
     if (!k.isValid(shape)) shape = k.fixShape(shape);
     this.sound(n, shape, "The kernel could not turn the far side into NURBS. Use a smaller thickness or a gentler surface.");
-    // Sewing can reorder the faces, so each is found by a point inside it.
+    // Sewing can reorder the faces, so each is found by a point inside it: among the faces whose box holds the point,
+    // the nearest, since an exact distance to a spline face is slow.
+    const boxes = before.map((f) => k.getBoundingBox(f)), pad = 1e-3;
     const tags = new Map<number, Tag>();
     for (const f of this.faces(shape)) {
-      const at = k.makeVertex(...this.pointOn(f));
-      const from = before.reduce((a, b) => (k.distanceBetween(b, at) < k.distanceBetween(a, at) ? b : a));
+      const p = this.pointOn(f), at = k.makeVertex(...p);
+      const near = before.filter((_, i) => {
+        const b = boxes[i]!;
+        return p[0] > b.xmin - pad && p[0] < b.xmax + pad && p[1] > b.ymin - pad && p[1] < b.ymax + pad && p[2] > b.zmin - pad && p[2] < b.zmax + pad;
+      });
+      const from = (near.length ? near : before).map((x) => ({ x, d: near.length === 1 ? 0 : k.distanceBetween(x, at) })).reduce((a, b) => (b.d < a.d ? b : a)).x;
       tags.set(this.hash(f), e.tags.get(this.hash(from))!);
     }
     return { shape, tags };
@@ -2640,6 +2646,23 @@ function meshVolume(k: OcctKernel, shape: ShapeHandle): number {
   return v / 6;
 }
 
+/** Each face's area and center from the display mesh, by face hash, within about 0.1 percent, as volumes are. */
+function meshFaces(k: OcctKernel, shape: ShapeHandle): Map<number, { area: number; center: Vec3 }> {
+  const { positions: p, indices: ix, faceGroups: g } = k.meshShape(shape, MESH);
+  const out = new Map<number, { area: number; center: Vec3 }>();
+  for (let i = 0; g && i < g.length; i += 3) {
+    let area = 0, c: Vec3 = [0, 0, 0];
+    for (let t = g[i]!; t < g[i]! + g[i + 1]!; t += 3) {
+      const [a, b, d] = [0, 1, 2].map((j) => [p[ix[t + j]! * 3]!, p[ix[t + j]! * 3 + 1]!, p[ix[t + j]! * 3 + 2]!] as Vec3) as [Vec3, Vec3, Vec3];
+      const w = Math.hypot(...cross(sub(b, a), sub(d, a))) / 2;
+      area += w;
+      c = add(c, scale(add(add(a, b), d), w / 3));
+    }
+    if (area > 0) out.set(g[i + 2]!, { area, center: scale(c, 1 / area) });
+  }
+  return out;
+}
+
 function toMesh(k: OcctKernel, shape: ShapeHandle, path: string, indexOf: (hash: number) => number): MeshData {
   const m = k.meshShape(shape, MESH);
   const groups: number[] = [];
@@ -2774,8 +2797,10 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
   const tags = new Map(evaluated.flatMap((e) => [...e.tags]));
   const seen = new Map<string, number>();
   const faceIndex = new Map<number, number>();
+  const measured = meshFaces(k, shape);
   const faces: FaceInfo[] = ev.faces(shape).map((f, i) => {
-    const h = ev.hash(f);
+    // An exact area takes long only on a spline face.
+    const h = ev.hash(f), kind = k.surfaceType(f), m = ["bspline", "bezier", "offset"].includes(kind) ? measured.get(h) : undefined;
     faceIndex.set(h, i);
     const t = tags.get(h)!;
     const n = (seen.get(t.name) ?? 0) + 1;
@@ -2784,9 +2809,9 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
       id: n === 1 ? t.name : `${t.name}~${n}`,
       name: t.name,
       src: t.node.src,
-      surface: k.surfaceType(f),
-      area: round(k.getSurfaceArea(f)),
-      center: tuple(k.getSurfaceCenterOfMass(f)).map(round) as Vec3,
+      surface: kind,
+      area: round(m ? m.area : k.getSurfaceArea(f)),
+      center: (m ? m.center : tuple(k.getSurfaceCenterOfMass(f))).map(round) as Vec3,
     };
   });
 

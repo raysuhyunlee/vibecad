@@ -41,6 +41,7 @@
 - a thread is built from flat triangles like a knurl, because the kernel silently fails to cut a swept helix where it crosses a coaxial cylinder; renders draw every triangle edge, so a thread looks dark
 - a `cut` that removes no volume fails with `CUT_NO_EFFECT`; it is told by the result having no face on a tool, not by volumes
 - the volumes a build reports, of each part and each step, are measured on the display mesh, within about 0.1 percent, because the kernel's exact volume takes seconds on a solid of many spline faces; exact mass properties are left for a later feature
+- so are the area and center `model.json` lists for a spline face; other faces' are exact
 - a `union` smaller than one of its inputs fails with `BAD_SHAPE`, since the kernel can lose a body that only touches another
 - import: `importStep(file)` loads a STEP file as a solid, with its path relative to the calling source file
 - a STEP file is an assembly: a body that stays several solids from one import becomes a body per solid, named after the lowest STEP instance that holds it, with the file's `__:1` suffix dropped and repeats numbered `-1`, `-2`; the part's only `body` takes the names as they are, another body prefixes its own, `motor.HORN`; each lists the body's features
@@ -390,3 +391,4 @@
 - 2026-12-04: add surface `cut` and `union`, named surface faces, and `onEdge` on a surface, so a trimmed surface and the surfaces it grows can thicken as one
 - 2026-12-04: `thicken` refuses a surface that bends tighter than the thickness toward the side it grows, which used to fold its far side silently
 - 2026-12-04: reported volumes come from the display mesh, and `CUT_NO_EFFECT` from the cut's faces, so a shell of spline faces builds about three times faster
+- 2026-12-04: a spline face's listed area and center come from the display mesh, and thickening finds renamed faces by their boxes, so the turtle shell builds in 6 s
