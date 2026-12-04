@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { BooleanOp, JoinType, OcctKernel, SweepMode, TransitionMode, type EvolutionData, type LabelTag, type ShapeHandle } from "occt-wasm";
 import { netCoords } from "./net.ts";
 import { blendSections, FIT, meet, Track, type SectionSurface, type Support } from "./sections.ts";
-import { interpolateWithTangents, reversed, smoothPieces, type Nurbs } from "./spline.ts";
+import { interpolatePeriodic, interpolateWithTangents, reversed, smoothPieces, type Nurbs } from "./spline.ts";
 import {
   BODY, EdgeSel, Instance, isWorld, MultiSection, NetSurface, originOf, RailRevolveSurface, sketchSrc, Solid, Spine, world,
   EASES, type CheckDef, type Ease, type EdgeRef, type FaceRef, type Helix, type JointDef, type KnurlPattern, type MateDef, type MotionDef, type OpenProfile, type Plane, type PortDef, type PortRef, type Profile, type Query, type Src, Surface, type Vec3,
@@ -247,7 +247,7 @@ export interface KeptFeature {
  * Kept features from another version are rebuilt. Bump this when a change to evaluation can change
  * any feature's solid or face names; the pinned kernel version counts on its own.
  */
-export const FEATURES_VERSION = `8/occt-wasm@${JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies["occt-wasm"]}`;
+export const FEATURES_VERSION = `9/occt-wasm@${JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies["occt-wasm"]}`;
 /** One part's feature results by key, so a changed part rebuilds only the features after the change. `put` gets every feature the build used, kept or new. */
 export interface FeatureStore {
   get(key: string): KeptFeature | undefined;
@@ -2012,7 +2012,11 @@ class Evaluator {
         const c = interpolateWithTangents(s.through.map((q) => [q[0]!, q[1]!, 0] as Vec3), [s.start[0]!, s.start[1]!, 0], [s.end[0]!, s.end[1]!, 0]);
         return k.makeBSplineEdge(c.poles.flat(), [], c.knots, c.mults, 3);
       }
-      if (s.t === "closedSpline") return k.interpolatePoints(s.through.map(on), true);
+      if (s.t === "closedSpline") {
+        // Not k.interpolatePoints(points, true): OCCT doubles the knot at the first point. See spline.ts.
+        const c = interpolatePeriodic(s.through.map((q) => [q[0]!, q[1]!, 0] as Vec3));
+        return k.makeBSplineEdge(c.poles.flat(), [], c.knots, c.mults, 3, true);
+      }
       return k.makeCircleArc(on(s.c), vec([0, 0, 1]), s.r, s.a0, s.a1);
     });
   }

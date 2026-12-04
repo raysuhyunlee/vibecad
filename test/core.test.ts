@@ -551,6 +551,22 @@ test("a spline through mirrored points is mirrored, with no bulge at its end", a
   }
 });
 
+test("a closed spline is symmetric, and the same whichever point comes first", async () => {
+  // OCCT's periodic interpolation doubles the knot at the first point, which breaks both.
+  const pts: [number, number][] = [[0, 72], [60, 40], [80, -6], [50, -80], [0, -105], [-50, -80], [-80, -6], [-60, 40]];
+  const k = await getKernel();
+  const curve = async (from: number) => {
+    const solid = [...(await build(part("Blob", () => ({ solid: extrude(closedSpline([...pts.slice(from), ...pts.slice(0, from)]), 1) }))())).shapes.values()][0]!;
+    return k.getSubShapes(solid, "edge").find((e) => k.curveData(e).kind === "bspline" && k.getBoundingBox(e).zmax < 0.5)!;
+  };
+  const a = await curve(0), b = await curve(3), r = k.curveParameters(a);
+  for (let i = 0; i < 40; i++) {
+    const p = k.curvePointAtParam(a, r.first + ((r.last - r.first) * i) / 40);
+    assert.ok(k.distanceBetween(k.makeVertex(-p.x, p.y, p.z), a) < 1e-6, `mirror of point ${i} is off the curve`);
+    assert.ok(k.distanceBetween(k.makeVertex(p.x, p.y, p.z), b) < 1e-6, `point ${i} moves with the first point`);
+  }
+});
+
 test("a closed spline and its offset build a smooth solid with one named wall", async () => {
   const blob = closedSpline([[10, 0], [0, 7], [-10, 0], [0, -7]]);
   const m = await facesOf(extrude(blob, 2).named("b"));

@@ -70,6 +70,34 @@ export function interpolateWithTangents(points: Vec3[], start: Vec3, end: Vec3) 
   return { poles: solve(A, B), knots: u, mults: u.map((_, i) => (i === 0 || i === n ? 4 : 1)) };
 }
 
+/**
+ * A periodic cubic B-spline through points, closing back to the first: chord-length parameters, the points as
+ * simple knots, so it is C2 everywhere and its shape does not depend on which point comes first.
+ *
+ * Not OCCT's periodic GeomAPI_Interpolate: it doubles the knot at the first point and guesses a tangent there,
+ * so the curvature jumps at that point and symmetric points give an asymmetric curve.
+ */
+export function interpolatePeriodic(points: Vec3[]) {
+  const n = points.length;
+  const u = [0];
+  for (let i = 1; i <= n; i++) u.push(u[i - 1]! + dist(points[i - 1]!, points[i % n]!));
+  const L = u[n]!;
+  // One period unrolled with knots past each end; unrolled pole j is pole j mod n.
+  const flat = [u[n - 3]! - L, u[n - 2]! - L, u[n - 1]! - L, ...u, u[1]! + L];
+  // The cubic basis at its knot flat[t], t = i + 3, where only unrolled poles i, i + 1 and i + 2 count.
+  const A = points.map((_, i) => {
+    const row = new Array<number>(n).fill(0), t = i + 3;
+    const span = flat[t + 1]! - flat[t - 1]!;
+    const w0 = (flat[t + 1]! - flat[t]!) ** 2 / (span * (flat[t + 1]! - flat[t - 2]!));
+    const w2 = (flat[t]! - flat[t - 1]!) ** 2 / (span * (flat[t + 2]! - flat[t - 1]!));
+    row[i]! += w0;
+    row[(i + 1) % n]! += 1 - w0 - w2;
+    row[(i + 2) % n]! += w2;
+    return row;
+  });
+  return { poles: solve(A, points), knots: u, mults: u.map(() => 1) };
+}
+
 function dist(a: Vec3, b: Vec3) {
   return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 }

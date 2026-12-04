@@ -52,6 +52,7 @@
 - a spline is a cubic with chord-length knots, as OCCT builds it, but vibe-cad scales each end tangent from the points at that end; OCCT scales the end tangent from the first points, which bulges the end
 - `round` cannot touch a spline; put a line or arc between them
 - `closedSpline(points)` is a smooth closed outline with no seam, and one wall, `side`
+- it is a periodic cubic with chord-length knots, smooth to curvature at every point, so its shape does not depend on which point comes first; OCCT's periodic interpolation is not used, since it doubles the knot at the first point
 - `offset(profile, distance)` moves an outline outward, or inward when negative, whichever way it was drawn; corners stay sharp, and offsets chain
 - an offset wall keeps the name of its nearest segment; the kernel can split an offset spline, so its wall gets `~2` and so on
 - an offset that leaves anything but one outline is `BAD_OFFSET`
@@ -379,3 +380,4 @@
 - 2026-11-30: add `railRevolveSurface`, a surface of several faces, and `path().open()`; surface tools are separate from solid ones; `thicken` takes only smooth surfaces; its far side is fitted as NURBS, so volumes are right
 - 2026-11-30: the model tree shows each feature's surface and sketches
 - 2026-12-04: `multiSection` reads its curves exactly, and keeps tangent across a spline face's knots, so it fits where it used to fail
+- 2026-12-04: `closedSpline` is smooth to curvature at its first point too, and symmetric points give a symmetric curve; shapes made with it move slightly
