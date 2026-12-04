@@ -54,12 +54,13 @@ export function quote(p: string, platform = process.platform) {
   const path = platform === "win32" ? p.replaceAll("\\", "/") : p;
   return /\s/.test(path) ? JSON.stringify(path) : path;
 }
-/** In the desktop app the agent runs the CLI on the app's own Node, so it needs no Node of its own. */
+/**
+ * In the desktop app the agent runs the app's `vibecad` launcher, which the app puts first on its PATH: a bare
+ * word needs no quotes or env prefix, which can keep a permission rule from matching, and in PowerShell a quoted
+ * path needs `&` and then waits for an approval the preview cannot show.
+ */
 export function cliCommand() {
-  if (!process.versions.electron) return `node ${quote(CLI)}`;
-  // The agent inherits ELECTRON_RUN_AS_NODE; the prefix keeps it when a shell drops it.
-  const run = `${quote(process.execPath)} ${quote(CLI)}`;
-  return process.platform === "win32" ? run : `ELECTRON_RUN_AS_NODE=1 ${run}`;
+  return process.versions.electron ? "vibecad" : `node ${quote(CLI)}`;
 }
 
 /** What the person said in one prompt: the prompt quotes each message as JSON. */
@@ -303,7 +304,7 @@ const claude: Adapter = {
         "-p",
         "--output-format", "stream-json", "--verbose",
         "--permission-mode", "acceptEdits",
-        "--allowedTools", `Bash(${cliCommand()}:*)`, "Read", "Edit", "Write", "Glob", "Grep",
+        "--allowedTools", `Bash(${cliCommand()}:*)`, `PowerShell(${cliCommand()} *)`, "Read", "Edit", "Write", "Glob", "Grep",
         // No MCP servers: the agent works through files and the vibecad CLI only.
         "--strict-mcp-config",
         ...(session ? ["--resume", session] : ["--session-id", newSession!]),

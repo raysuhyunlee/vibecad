@@ -4,12 +4,12 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { request } from "node:http";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import updater from "electron-updater";
-import { installCli } from "./cli-path.js";
+import { installCli, writeLauncher } from "./cli-path.js";
 
 const CLI = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 const ICON = fileURLToPath(new URL("./assets/icon.png", import.meta.url));
@@ -37,6 +37,7 @@ async function shellPath() {
 }
 
 let server;
+let launcherBin;
 let socket;
 let win;
 let splash;
@@ -67,6 +68,9 @@ function start() {
   // The server and every process it starts run this binary as plain Node. Only they get the flag:
   // Chromium's own helper processes inherit the app's environment and must not.
   const env = { ...process.env, ELECTRON_RUN_AS_NODE: "1" };
+  // The agent runs the CLI as `vibecad`, so the launcher's folder leads PATH whatever the shell set.
+  const path = Object.keys(env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+  env[path] = [launcherBin, env[path]].filter(Boolean).join(delimiter);
   server = spawn(process.execPath, [CLI, "dev", "--socket", socket], { cwd: homedir(), env, stdio: ["ignore", "pipe", "inherit"] });
   let out = "";
   let announced = false;
@@ -329,9 +333,13 @@ else {
     protocol.handle("vibecad", forward);
     app.dock?.setIcon(ICON);
     showSplash();
-    if (app.isPackaged) {
-      try { installCli({ home: homedir(), exe: process.execPath, cli: CLI, appImage: process.env.APPIMAGE }); }
-      catch (e) { console.error("could not install the vibecad command:", e.message); }
+    try {
+      const opts = { exe: process.execPath, cli: CLI, appImage: process.env.APPIMAGE };
+      // An unpackaged app keeps its launcher to itself, so the person's `vibecad` stays the installed one.
+      const file = app.isPackaged ? installCli({ home: homedir(), ...opts }) : writeLauncher({ bin: join(app.getPath("userData"), "bin"), ...opts });
+      launcherBin = dirname(file);
+    } catch (e) {
+      fail(`Vibecad could not write its vibecad command, which the agent uses to build: ${e.message}`);
     }
   });
 }
