@@ -35,7 +35,8 @@
       "package.json",
       "LICENSE",
       "THIRD_PARTY_NOTICES.md",
-      "licenses/**"
+      "licenses/**",
+      "!node_modules/onnxruntime-web/**"
     ],
     "extraResources": [
       {
@@ -61,17 +62,29 @@
       "entitlementsInherit": "app/entitlements.mac.plist",
       "extendInfo": {
         "NSMicrophoneUsageDescription": "Vibecad listens while you hold Space to talk."
-      }
+      },
+      "files": [
+        "!node_modules/onnxruntime-node/bin/napi-v6/!(darwin)/**",
+        "!node_modules/onnxruntime-node/bin/napi-v6/darwin/!(${arch})/**"
+      ]
     },
     "win": {
       "artifactName": "Vibecad-Setup-${version}.${ext}",
       "icon": "app/assets/icon.ico",
-      "target": "nsis"
+      "target": "nsis",
+      "files": [
+        "!node_modules/onnxruntime-node/bin/napi-v6/!(win32)/**",
+        "!node_modules/onnxruntime-node/bin/napi-v6/win32/!(${arch})/**"
+      ]
     },
     "linux": {
       "artifactName": "Vibecad-${version}-${arch}.${ext}",
       "icon": "app/assets/icon.png",
-      "target": "AppImage"
+      "target": "AppImage",
+      "files": [
+        "!node_modules/onnxruntime-node/bin/napi-v6/!(linux)/**",
+        "!node_modules/onnxruntime-node/bin/napi-v6/linux/!(${arch})/**"
+      ]
     }
   },
   "dependencies": {

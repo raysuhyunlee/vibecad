@@ -242,8 +242,8 @@ function offerUpdate(info, { manual = false } = {}) {
     quitting = true;
     // Nothing of the old version may still run when the installer replaces its files.
     stopServer();
-    // Install silently and reopen the app.
-    setupUpdater().quitAndInstall(true, true);
+    // Show the installer's progress so the person sees the update running, then reopen the app.
+    setupUpdater().quitAndInstall(false, true);
   });
   // Closing during the download cancels it; closing before installing puts this version off.
   w.on("closed", () => {
