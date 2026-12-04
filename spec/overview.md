@@ -340,6 +340,7 @@
 - not yet verified: how close the agent places asked dims on real photos and sketches
 - wip: npm distribution. Node will not strip types under `node_modules`, so vibecad runs from this repo today; a release needs compiled output
 - not yet verified: identical geometry across macOS, Linux and Windows; large assemblies; real microphone input; a successful codex turn
+- later: `thicken` could build its far side and walls as NURBS itself, instead of converting the kernel's offset faces and sewing them again; faces would keep their names without being found again, but it means doing the kernel's trimming and joining; worth it if conversion or renaming fails or grows slow
 
 ## revision history
 
