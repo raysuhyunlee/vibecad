@@ -21,73 +21,136 @@ const len = (a: Vec3) => Math.hypot(...a);
 const cross = (a: Vec3, b: Vec3): Vec3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 const angle = (a: Vec3, b: Vec3) => (Math.atan2(len(cross(a, b)), dot(a, b)) * 180) / Math.PI;
 
-type Span = { s: number; h: number; p0: Vec3; p1: Vec3; t0: Vec3; t1: Vec3; edge: number };
+/**
+ * One edge of a track: its points and unit tangents by its own parameter, run from `from` to `to`, either way, and the
+ * parameters of its knots, where it can be less smooth.
+ */
+export interface TrackEdge {
+  from: number;
+  to: number;
+  knots?: number[];
+  at(t: number): Vec3;
+  tangent(t: number): Vec3;
+}
 
-/** A chain of edges as one curve by distance along it, from dense points and unit tangents. A closed one wraps around. */
+type Piece = { s: number; h: number; t0: number; t1: number; edge: number };
+const PIECES = 64;
+// Gauss-Legendre nodes and weights on [0, 1].
+const GAUSS = [[0.5, 0.2844444444444444], [0.2307653449471585, 0.2393143352496832], [0.7692346550528415, 0.2393143352496832],
+  [0.0469100770306680, 0.1184634425280945], [0.9530899229693320, 0.1184634425280945]] as const;
+
+/**
+ * A chain of edges as one curve by distance along it. It reads each edge's own curve wherever it is asked, so it is as
+ * smooth as the edges; only the distance is worked out, by quadrature, to well under a nanometre. A closed one wraps around.
+ */
 export class Track {
-  readonly spans: Span[] = [];
   readonly length: number;
   readonly closed: boolean;
   /** Where two edges meet, and the angle between them there. */
   readonly joints: Array<{ s: number; angle: number }> = [];
-  constructor(edges: Array<{ points: Vec3[]; tangents: Vec3[] }>, closed: boolean) {
+  private readonly pieces: Piece[] = [];
+  private readonly found = new Map<number, number>();
+  private readonly edges: TrackEdge[];
+  constructor(edges: TrackEdge[], closed: boolean) {
+    this.edges = edges;
     let s = 0;
     edges.forEach((e, edge) => {
-      for (let i = 1; i < e.points.length; i++) {
-        const p0 = e.points[i - 1]!, p1 = e.points[i]!, t0 = e.tangents[i - 1]!, t1 = e.tangents[i]!;
-        // An arc's length from its chord and the turn between its ends.
-        const half = Math.asin(Math.min(1, len(sub(t1, t0)) / 2));
-        const h = len(sub(p1, p0)) * (half < 1e-6 ? 1 : half / Math.sin(half));
-        if (h < 1e-12) continue;
-        this.spans.push({ s, h, p0, p1, t0, t1, edge });
-        s += h;
-      }
+      // Pieces end at the knots, so quadrature never runs across one, and are no longer than a 64th of the edge.
+      const x = (t: number) => (t - e.from) / (e.to - e.from);
+      const stops = [0, ...(e.knots ?? []).map(x).filter((v) => v > 1e-9 && v < 1 - 1e-9).sort((a, b) => a - b), 1];
+      stops.slice(1).forEach((b, i) => {
+        const a = stops[i]!, count = Math.ceil((b - a) * PIECES - 1e-9);
+        for (let q = 0; q < count; q++) {
+          const t0 = e.from + (e.to - e.from) * (a + ((b - a) * q) / count), t1 = e.from + (e.to - e.from) * (a + ((b - a) * (q + 1)) / count);
+          const h = this.reach(edge, t0, t1);
+          if (h < 1e-12) continue;
+          this.pieces.push({ s, h, t0, t1, edge });
+          s += h;
+        }
+      });
     });
     this.length = s;
     this.closed = closed;
-    this.spans.forEach((b, i) => {
-      const a = i ? this.spans[i - 1]! : closed ? this.spans.at(-1)! : undefined;
-      if (a && (a.edge !== b.edge || i === 0)) this.joints.push({ s: b.s, angle: angle(a.t1, b.t0) });
+    edges.forEach((e, i) => {
+      const next = i + 1 < edges.length ? i + 1 : closed ? 0 : -1;
+      if (next < 0) return;
+      const start = this.pieces.find((p) => p.edge === next);
+      if (start) this.joints.push({ s: next ? start.s : 0, angle: angle(this.dir(i, e.to), this.dir(next, edges[next]!.from)) });
     });
   }
-  private span(s: number): [Span, number] {
+  /** The unit tangent along the run. */
+  private dir(edge: number, t: number): Vec3 {
+    const e = this.edges[edge]!;
+    return times(e.tangent(t), Math.sign(e.to - e.from));
+  }
+  /** How fast the point moves with the parameter, from its points either side, within the edge. */
+  private speed(edge: number, t: number) {
+    const e = this.edges[edge]!, lo = Math.min(e.from, e.to), hi = Math.max(e.from, e.to), d = (hi - lo) * 1e-5;
+    const a = Math.max(lo, t - d), b = Math.min(hi, t + d);
+    return len(sub(e.at(b), e.at(a))) / (b - a);
+  }
+  /** The length between two parameters of an edge. */
+  private reach(edge: number, t0: number, t1: number) {
+    return GAUSS.reduce((sum, [x, w]) => sum + w * this.speed(edge, t0 + (t1 - t0) * x), 0) * Math.abs(t1 - t0);
+  }
+  private piece(s: number): [Piece, number] {
     if (this.closed) s = ((s % this.length) + this.length) % this.length;
-    let lo = 0, hi = this.spans.length - 1;
+    let lo = 0, hi = this.pieces.length - 1;
     while (lo < hi) {
       const mid = (lo + hi + 1) >> 1;
-      if (this.spans[mid]!.s <= s) lo = mid;
+      if (this.pieces[mid]!.s <= s) lo = mid;
       else hi = mid - 1;
     }
-    const at = this.spans[lo]!;
-    return [at, (s - at.s) / at.h];
+    return [this.pieces[lo]!, s - this.pieces[lo]!.s];
+  }
+  /** The edge and its parameter at a distance, by Newton on the length. */
+  private param(s: number): [number, number] {
+    const [p, into] = this.piece(s);
+    let t = this.found.get(s);
+    if (t === undefined) {
+      const run = p.t1 - p.t0;
+      let x = Math.min(1, Math.max(0, into / p.h));
+      for (let i = 0; i < 12; i++) {
+        const at = p.t0 + run * x, step = (this.reach(p.edge, p.t0, at) - into) / (this.speed(p.edge, at) * Math.abs(run));
+        x = Math.min(1, Math.max(0, x - step));
+        if (Math.abs(step) * p.h < 1e-12) break;
+      }
+      t = p.t0 + run * x;
+      if (this.found.size > 50000) this.found.clear();
+      this.found.set(s, t);
+    }
+    return [p.edge, t];
   }
   at(s: number): Vec3 {
-    const [a, x] = this.span(s), y = 1 - x;
-    const p = add(times(a.p0, y * y * (1 + 2 * x)), a.p1, x * x * (3 - 2 * x));
-    return add(add(p, a.t0, a.h * x * y * y), a.t1, -a.h * x * x * y);
+    const [edge, t] = this.param(s);
+    return this.edges[edge]!.at(t);
   }
-  /** Unit to within the sampling. */
+  /** Unit. */
   tangent(s: number): Vec3 {
-    const [a, x] = this.span(s), y = 1 - x;
-    return add(add(times(sub(a.p1, a.p0), (6 * x * y) / a.h), a.t0, y * (1 - 3 * x)), a.t1, x * (3 * x - 2));
+    const [edge, t] = this.param(s);
+    return this.dir(edge, t);
   }
   edgeAt(s: number) {
-    return this.span(s)[0].edge;
+    return this.piece(s)[0].edge;
   }
   /** The middle of one edge. */
   middleOf(edge: number) {
-    const own = this.spans.filter((a) => a.edge === edge), mid = own[own.length >> 1]!;
-    return mid.s + mid.h / 2;
+    const own = this.pieces.filter((p) => p.edge === edge);
+    return (own[0]!.s + own.at(-1)!.s + own.at(-1)!.h) / 2;
   }
-  /** The joints strictly between two distances, going around a closed track as they do. */
-  jointsIn(from: number, to: number) {
-    const [a, b] = from < to ? [from, to] : [to, from], out: Array<{ s: number; angle: number }> = [];
+  /** The given distances strictly between two others, going around a closed track as they do. */
+  within(from: number, to: number, list: number[]) {
+    const [a, b] = from < to ? [from, to] : [to, from], out: number[] = [];
     const turns = this.closed ? [-2, -1, 0, 1, 2] : [0];
-    for (const t of turns) for (const j of this.joints) {
-      const s = j.s + t * this.length;
-      if (s > a + 1e-6 && s < b - 1e-6) out.push({ s, angle: j.angle });
+    for (const t of turns) for (const v of list) {
+      const s = v + t * this.length;
+      if (s > a + 1e-6 && s < b - 1e-6) out.push(s);
     }
     return out;
+  }
+  /** The joints strictly between two distances. */
+  jointsIn(from: number, to: number) {
+    return this.joints.flatMap((j) => this.within(from, to, [j.s]).map((s) => ({ s, angle: j.angle })));
   }
 }
 
@@ -176,6 +239,17 @@ function along(track: Track, x: number[], s: number[]) {
     const { w, d } = map(t);
     return { s: w.reduce((q, v, i) => q + v * s[i]!, 0), d: d.reduce((q, v, i) => q + v * s[i]!, 0) };
   };
+  /** The parameters where it reaches the given distances, strictly between its ends. */
+  const paramsAt = (list: number[]) => track.within(s[0]!, s.at(-1)!, list).map((target) => {
+    let lo = 0, hi = 1;
+    const up = s.at(-1)! > s[0]!;
+    for (let i = 0; i < 60; i++) {
+      const mid = (lo + hi) / 2;
+      if (dist(mid).s < target === up) lo = mid;
+      else hi = mid;
+    }
+    return (lo + hi) / 2;
+  });
   return {
     dist: (t: number) => dist(t).s,
     at: (t: number) => track.at(dist(t).s),
@@ -186,16 +260,8 @@ function along(track: Track, x: number[], s: number[]) {
     /** Whether the distance only ever rises or only falls. */
     steady: () => Array.from({ length: 201 }, (_, i) => dist(i / 200).d).every((d, _, all) => d * all[0]! > 0),
     /** The parameters where its edges join. */
-    joints: () => track.jointsIn(s[0]!, s.at(-1)!).map((j) => {
-      let lo = 0, hi = 1;
-      const up = s.at(-1)! > s[0]!;
-      for (let i = 0; i < 60; i++) {
-        const mid = (lo + hi) / 2;
-        if (dist(mid).s < j.s === up) lo = mid;
-        else hi = mid;
-      }
-      return (lo + hi) / 2;
-    }),
+    joints: () => paramsAt(track.joints.map((j) => j.s)),
+    paramsAt,
   };
 }
 
@@ -204,6 +270,8 @@ export interface Support {
   normal(s: number): Vec3;
   /** Along the face, square to the section, and off the face. */
   out(s: number): Vec3;
+  /** Distances along the section where the face's normal may change its curvature at once, such as across its knots. */
+  breaks: number[];
 }
 export interface SectionSurface {
   net: Vec3[][];
@@ -337,8 +405,8 @@ export function blendSections(
     return add(mix(r.w, c.data), mix(c.w, r.off));
   };
 
-  // A cubic with a double knot where curves join, since only their direction is continuous there, and as many even
-  // spans between as it takes. Sites are the Greville points, where interpolation always has one answer.
+  // A cubic with a double knot where curves join, since only their direction is continuous there, and where a face's
+  // normal breaks, and as many even spans between as it takes. Sites are the Greville points, where interpolation always has one answer.
   const tidy = (a: number[]) => [...a].sort((x, y) => x - y).filter((v, i, all) => v > 1e-6 && v < 1 - 1e-6 && (!i || v - all[i - 1]! > 1e-6));
   const axis = (simple: number[], double: number[]) => {
     const twice = tidy(double), once = tidy(simple).filter((v) => twice.every((d) => Math.abs(v - d) > 1e-6));
@@ -359,7 +427,9 @@ export function blendSections(
       return { knots, count, sites, middles, row: (t: number) => [...basis(knots, count, 3, t)] };
     };
   };
-  const axisU = axis(us, S.flatMap((c) => c.joints())), axisV = axis(vs, G.flatMap((c) => c.joints()));
+  // Where a tangent face's normal changes its curvature at once, so does the slope it sets, so the net may too.
+  const breaks = (["start", "end"] as const).flatMap((side) => support[side] ? S[side === "start" ? 0 : last]!.paramsAt(support[side]!.breaks) : []);
+  const axisU = axis(us, [...S.flatMap((c) => c.joints()), ...breaks]), axisV = axis(vs, G.flatMap((c) => c.joints()));
   for (let nu = 4, nv = 4; ; ) {
     const U = axisU(nu), V = axisV(nv);
     const half = solve(U.sites.map(U.row), U.sites.map((u) => V.sites.flatMap((v) => point(u, v))));

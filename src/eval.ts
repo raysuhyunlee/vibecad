@@ -1116,13 +1116,15 @@ class Evaluator {
     return made;
   }
 
-  /** Edges in order as one track, each run the way the chain goes. */
+  /** Edges in order as one track, each run the way the chain goes, read from their own curves. */
   track3d(edges: Array<{ e: ShapeHandle; back: boolean }>, closed: boolean) {
-    const k = this.k, COUNT = 128;
+    const k = this.k;
     return new Track(edges.map(({ e, back }) => {
-      const { first, last } = k.curveParameters(e);
-      const at = Array.from({ length: COUNT + 1 }, (_, i) => first + ((last - first) * (back ? COUNT - i : i)) / COUNT);
-      return { points: at.map((t) => tuple(k.curvePointAtParam(e, t))), tangents: at.map((t) => scale(norm(tuple(k.curveTangent(e, t))), back ? -1 : 1)) };
+      const { first, last } = k.curveParameters(e), d = k.curveData(e);
+      return {
+        from: back ? last : first, to: back ? first : last, knots: "bspline" in d && d.bspline ? d.bspline.knots : [],
+        at: (t: number) => tuple(k.curvePointAtParam(e, t)), tangent: (t: number) => norm(tuple(k.curveTangent(e, t))),
+      };
     }), closed);
   }
 
@@ -1212,7 +1214,12 @@ class Evaluator {
         }
         return scale(across(at), side);
       };
-      return { normal, out };
+      // Only edges with one face beside them can be used, and only they are looked at.
+      const breaks = this.knotCrossings(track, (at) => {
+        const f = beside[track.edgeAt(at)]!;
+        return f.length === 1 ? f[0] : undefined;
+      });
+      return { normal, out, breaks };
     };
     const last = sections.length - 1;
     const support = { start: supportOf(0), end: supportOf(last) };
@@ -1230,6 +1237,60 @@ class Evaluator {
       return square.start || square.end ? this.track3d(this.spineEdges(g, square).map((e) => ({ e, back: false })), false) : track;
     });
     return blendSections(sections.map((c) => c.track), laid, support, fail);
+  }
+
+  /**
+   * Where a track on spline faces crosses their knot lines at which the surface is no smoother than a cubic's, so its
+   * normal changes its curvature at once. Distances along the track.
+   */
+  knotCrossings(track: Track, faceAt: (s: number) => ShapeHandle | undefined): number[] {
+    const k = this.k, COUNT = 512, lines = new Map<number, Array<{ dir: 0 | 1; at: number; span: number; seam: boolean }>>();
+    const linesOf = (f: ShapeHandle) => {
+      const h = this.hash(f);
+      let found = lines.get(h);
+      if (!found) {
+        const d = k.surfaceData(f);
+        found = [];
+        if (d.kind === "bspline") {
+          const b = d.bspline;
+          for (const [dir, degree, knots, mults, periodic] of [[0, b.degreeU, b.knotsU, b.multiplicitiesU, b.periodicU], [1, b.degreeV, b.knotsV, b.multiplicitiesV, b.periodicV]] as const) {
+            const span = knots.at(-1)! - knots[0]!;
+            knots.forEach((at, i) => {
+              const inner = periodic ? i < knots.length - 1 : i > 0 && i < knots.length - 1;
+              if (inner && degree - mults[i]! <= 2) found!.push({ dir, at, span, seam: periodic && i === 0 });
+            });
+          }
+        }
+        lines.set(h, found);
+      }
+      return found;
+    };
+    const uv = (f: ShapeHandle, s: number) => {
+      const { u, v } = k.uvFromPoint(f, vec(track.at(s)));
+      return [u, v] as const;
+    };
+    const out: number[] = [];
+    const samples = Array.from({ length: COUNT + 1 }, (_, i) => (track.length * i) / COUNT);
+    samples.slice(1).forEach((b, i) => {
+      const a = samples[i]!, f = faceAt(a), g = faceAt(b);
+      if (!f || !g || this.hash(g) !== this.hash(f)) return;
+      const ua = uv(f, a), ub = uv(f, b);
+      for (const line of linesOf(f)) {
+        const x = ua[line.dir], y = ub[line.dir];
+        // Across a periodic face's seam the parameter jumps by a period, and only the seam's own knot lies there.
+        const wraps = Math.abs(y - x) > line.span / 2;
+        if (wraps ? !line.seam : (x - line.at) * (y - line.at) >= 0) continue;
+        let lo = a, hi = b;
+        for (let q = 0; q < 50; q++) {
+          const mid = (lo + hi) / 2, m = uv(f, mid)[line.dir];
+          const sameAsStart = wraps ? Math.abs(m - x) < line.span / 2 : (m - line.at) * (x - line.at) > 0;
+          if (sameAsStart) lo = mid;
+          else hi = mid;
+        }
+        out.push((lo + hi) / 2);
+      }
+    });
+    return out;
   }
 
   /** A surface as the kernel uses it: a face, or a shell of faces for a rail revolve. */

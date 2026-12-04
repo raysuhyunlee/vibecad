@@ -977,6 +977,40 @@ test("a multi-section surface leaves a curved shell smoothly, and joins it", asy
   assert.throws(() => multiSection([end, end], { guides: [onEdge(dome, rim, { tangent: "outer" })] }), /only the first and last/);
 });
 
+test("a multi-section surface stays tangent to a spline face across its knots", async () => {
+  // An eave over an opening cut in a rail revolve: the rail's points are knots of the shell, where its normal changes
+  // its curvature at once, and the cut edge is a dense spline. Both used to keep the fit from closing in.
+  const e = 2 / 2.4, halfW = 80, widestY = -6, top = 43, reach = (front: boolean) => (front ? 105 + widestY : 72 - widestY);
+  const planAt = (t: number, sign: 1 | -1): [number, number] => {
+    const c = Math.cos(t);
+    return [sign * halfW * Math.sin(t) ** e, widestY - reach(c > 0) * Math.sign(c) * Math.abs(c) ** e];
+  };
+  // The rail passes through where it crosses +x, and the section is the cut there.
+  const t0 = Math.acos(-((6 / reach(false)) ** (1 / e))), rimX = planAt(t0, 1)[0];
+  const ts = [...Array.from({ length: 15 }, (_, i) => ((i + 1) / 16) * Math.PI).filter((t) => Math.abs(t - t0) > 1e-3), t0].sort((x, y) => x - y);
+  const rail = closedSpline([[0, 72], ...ts.toReversed().map((t) => planAt(t, -1)), [0, -105], ...ts.map((t) => planAt(t, 1))]);
+  const flare = Math.PI / 6, section = path([rimX + 12 * Math.cos(flare), -12 * Math.sin(flare)])
+    .spline([[rimX, 0], [rimX / 2, top]], { start: [-Math.cos(flare), Math.sin(flare)], end: [-1, 0] }).named("shoulder").line([0, top]).open();
+  const skin = railRevolveSurface(section, rail, plane([0, 0, 0]));
+  const tip = (7 * Math.PI) / 16, q = planAt(tip, 1), mid = -105 * 0.77, r = (q[0] ** 2 + (q[1] - mid) ** 2) / (2 * (q[1] - mid)), c = mid + r;
+  const angle = Math.atan2(q[1] - c, q[0]) + 0.2, end: [number, number] = [r * Math.cos(angle), c + r * Math.sin(angle)];
+  const opening = extrude(path([-end[0], end[1]]).arc([0, c], end).named("edge").line([160, end[1]]).line([160, -210]).line([-160, -210]).line([-160, end[1]]).close(),
+    top + 40, plane([0, 0, -20])).named("opening");
+  const host = thicken(skin, -2.5).named("shell").cut(opening);
+  const at = (t: number, f: number, z: number): Vec3 => {
+    const [x, y] = planAt(Math.abs(t), t < 0 ? -1 : 1);
+    return [x * f, y * f, z];
+  };
+  const a1 = -tip + 0.12, b1 = tip - 0.12;
+  const outer = [0.2, 0.35, 0.5, 0.65, 0.8].map((x) => at(a1 + (b1 - a1) * x, 1 + 0.03 * Math.sin(Math.PI * x), 17 * Math.sin(Math.PI * x)));
+  const eave = multiSection([
+    onEdge(host, edges.between("shell.top.shoulder", "opening.edge"), { tangent: "shell.top.shoulder" }),
+    spine(at(a1, 1, 0)).spline([...outer, at(b1, 1, 0)]),
+  ], { guides: [spine(at(-tip, 1, 0)).spline([at(-tip + 0.06, 1, 0), at(a1, 1, 0)]), spine(at(tip, 1, 0)).spline([at(tip - 0.06, 1, 0), at(b1, 1, 0)])] });
+  const s = await surfaceOf(eave);
+  assert.ok(s.net!.length > 4);
+});
+
 import { basis } from "../viewer/nurbs.js";
 import { movePoint, netCoords } from "../src/net.ts";
 
