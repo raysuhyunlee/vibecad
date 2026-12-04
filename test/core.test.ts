@@ -1475,3 +1475,12 @@ test("a surface trims with solids, joins an eave off its new edge, and thickens 
   await fails(cap.union(surface([[[0, 0, 90], [0, 10, 90]], [[10, 0, 90], [10, 10, 90]]])), /one sheet/);
   assert.throws(() => dome.cut(), /at least one/);
 });
+
+test("a surface thicker than its tightest bend toward its far side is refused, not folded", async () => {
+  // A tube of radius 3 with its normal out: thickening out never folds, thickening in folds at 3.
+  const tube = railRevolveSurface(path([3, 0]).line([3, 10]).open(), circle(3));
+  const thick = (t: number) => build(part("P", () => thicken(tube, t))());
+  await thick(4);
+  await thick(-2);
+  await assert.rejects(thick(-3.5), (e: CadError) => e.code === "BAD_SHAPE" && /bends tighter than the thickness: radius 3 at/.test(e.message));
+});

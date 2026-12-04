@@ -1518,6 +1518,11 @@ class Evaluator {
           ? "thicken needs a smooth surface. round() the corners of the section and the rail, keep splines tangent to their neighbors, and end a section on the axis square to it, such as with a spline whose end is [-1, 0]."
           : "thicken needs a smooth surface. Use degree 2 or more where the net bends.");
     }
+    const bend = this.tightest(f, thickness);
+    if (bend && bend.radius <= Math.abs(thickness)) {
+      throw new CadError("BAD_SHAPE", `the surface bends tighter than the thickness: radius ${round(bend.radius)} at [${bend.at.map(round).join(", ")}]`, n.src,
+        "Its far side would fold over itself there. Use a smaller thickness, or a gentler surface there.");
+    }
     let shape: ShapeHandle;
     try {
       shape = k.thicken(f, thickness, 1e-6);
@@ -1608,6 +1613,37 @@ class Evaluator {
       tags.set(h, { name: `${n.name}.${name}`, node: n });
     }
     return { shape, tags };
+  }
+
+  /** The tightest bend, sampled on each face, whose center is on the side the thickness goes. */
+  tightest(shape: ShapeHandle, thickness: number): { radius: number; at: Vec3 } | undefined {
+    const k = this.k, N = 32;
+    let worst: { radius: number; at: Vec3 } | undefined;
+    for (const f of this.faces(shape)) {
+      if (k.surfaceType(f) === "plane") continue;
+      // The kernel's curvature is the underlying surface's, negative when its center is against that surface's normal.
+      const side = k.shapeOrientation(f) === "reversed" ? -1 : 1;
+      const { uMin, uMax, vMin, vMax } = k.uvBounds(f);
+      for (let i = 0; i <= N; i++) {
+        for (let j = 0; j <= N; j++) {
+          const u = uMin + ((uMax - uMin) * i) / N, v = vMin + ((vMax - vMin) * j) / N;
+          if (k.classifyPointOnFace(f, u, v) === "out") continue;
+          let c: ReturnType<typeof k.surfaceCurvature>;
+          try {
+            c = k.surfaceCurvature(f, u, v);
+          } catch {
+            continue; // undefined at a pole, where a face closes to a point
+          }
+          // occt-wasm fills its fields one place off: gaussian and mean hold the two principal curvatures.
+          for (const bend of [c.gaussian, c.mean]) {
+            const toward = bend * side * Math.sign(thickness);
+            if (!(toward > 0) || (worst && 1 / toward >= worst.radius)) continue;
+            worst = { radius: 1 / toward, at: tuple(k.pointOnSurface(f, u, v)) };
+          }
+        }
+      }
+    }
+    return worst;
   }
 
   /**

@@ -76,7 +76,7 @@
 - a section across the axis or off the rail is `BAD_PROFILE`; a rail that does not go around the axis, or crosses +x more than once, is `BAD_RAIL`, and one that another ray from the axis crosses twice can make `BAD_SHAPE`
 - `surface(net, { degree, weights })` is a freeform NURBS surface from a grid of control points, `net[i][j]` with i along u and j along v; it passes through the four corners and is pulled toward the other points, harder with a larger weight; degree is per direction, default cubic or less, and knots are uniform; the normal is u cross v
 - `surface.named(name)` names it; the name is not part of a feature's key
-- a surface is a value, not a solid: `thicken(surface, thickness)` makes it a solid along the normal, or against it when negative, with faces `top` on the normal's side, `bottom`, and a wall per net edge, `u0 u1 v0 v1`; one thicker than the surface's tightest bend is `BAD_SHAPE`
+- a surface is a value, not a solid: `thicken(surface, thickness)` makes it a solid along the normal, or against it when negative, with faces `top` on the normal's side, `bottom`, and a wall per net edge, `u0 u1 v0 v1`; one as thick as or thicker than the surface's tightest bend toward the side it grows is `BAD_SHAPE`, with the radius and place, since its far side would fold over itself; the bend is sampled on a grid over each face, so a fold narrower than the grid can pass
 - the far side of a thickened surface is fitted as NURBS, within about 0.00001 mm where it was measured, and planes stay planes; the kernel's own offset faces give wrong volumes where the surface has many spans
 - `thicken` takes only a surface that is tangent-continuous to 0.1 degree, and curvature need not match; one with a crease is `BAD_SURFACE`, with its angle and place: between faces, at a kink in a degree 1 net, or at the tip where a section reaches the axis at a slope; showing a surface and `split` allow creases
 - a crease within 0.1 degree is kept, not smoothed, and parts or overlaps the far side by about the thickness times the angle in radians, 0.0035 mm at 2 mm; the kernel can still fail on one, which is `BAD_SHAPE`
@@ -387,3 +387,4 @@
 - 2026-12-04: `multiSection` reads its curves exactly, and keeps tangent across a spline face's knots, so it fits where it used to fail
 - 2026-12-04: `closedSpline` is smooth to curvature at its first point too, and symmetric points give a symmetric curve; shapes made with it move slightly
 - 2026-12-04: add surface `cut` and `union`, named surface faces, and `onEdge` on a surface, so a trimmed surface and the surfaces it grows can thicken as one
+- 2026-12-04: `thicken` refuses a surface that bends tighter than the thickness toward the side it grows, which used to fold its far side silently
