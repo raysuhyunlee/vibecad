@@ -70,11 +70,18 @@ export type Segment = (
   | { t: "spline"; through: Pt[]; start: Pt; end: Pt }
   | { t: "closedSpline"; through: Pt[] }
 ) & { name?: string };
-/** A closed 2D outline in its sketch plane's x and y. */
+/** A closed 2D outline in its sketch plane's x and y, or the profiles picked from a sketch. */
 export interface Profile {
+  /** Picked from a sketch: every loop's segments in order, each named for its loop. */
   segments: Segment[];
   /** Applied in order after the segments. See offset. */
   offsets?: number[];
+  region?: Region;
+}
+/** Profiles of a sketch, by the names of the loops they lie inside, or by points in them. */
+export interface Region {
+  loops: Array<{ name: string; profile: Profile }>;
+  pick: Array<string | Pt> | "all";
 }
 
 /** An open 2D curve in its sketch plane's x and y, for making surfaces. Its segments run on from `start`. */
@@ -104,7 +111,52 @@ export function closedSpline(points: Pt[]): Profile {
  */
 export function offset(profile: Profile, distance: number): Profile {
   if (!Number.isFinite(distance) || distance === 0) throw new Error(`offset: distance must be a non-zero number, got ${distance}`);
+  if (profile.region) throw new Error("offset: offset a sketch's loops before sketching them");
   return drawn({ ...profile, offsets: [...(profile.offsets ?? []), distance] });
+}
+
+/**
+ * Closed outlines that split the plane into profiles: each region they bound. A profile's id is the names of the loops
+ * it lies inside, joined by "&". An array of outlines is named name[i].
+ */
+export class Sketch {
+  readonly loops: Array<{ name: string; profile: Profile }>;
+  constructor(curves: Record<string, Profile | Profile[]>) {
+    this.loops = Object.entries(curves).flatMap(([name, c]) => {
+      if (!/^[A-Za-z_]\w*$/.test(name)) throw new Error(`sketch: "${name}" is not a valid loop name`);
+      const list = Array.isArray(c) ? c.map((profile, i) => ({ name: `${name}[${i}]`, profile })) : [{ name, profile: c }];
+      for (const l of list) if (l.profile.region) throw new Error(`sketch: ${l.name} is picked from a sketch, not an outline`);
+      return list;
+    });
+    if (this.loops.length === 0) throw new Error("sketch: needs at least one outline");
+  }
+  /** The profiles with these ids, such as "rim" or "rim&hex", as one profile. */
+  profile(...ids: string[]): Profile {
+    if (ids.length === 0) throw new Error("sketch.profile: needs at least one id");
+    return this.pick(ids);
+  }
+  /** The profiles holding these points. */
+  at(...points: Pt[]): Profile {
+    if (points.length === 0) throw new Error("sketch.at: needs at least one point");
+    return this.pick(points);
+  }
+  /** Every profile, as one. */
+  all(): Profile {
+    return this.pick("all");
+  }
+  private pick(pick: Region["pick"]): Profile {
+    const segments = this.loops.flatMap(({ name, profile: p }) => p.segments.map((seg, i) => ({
+      ...seg, name: seg.name ? `${name}.${seg.name}` : p.segments.length === 1 ? name : `${name}.side[${i}]`,
+    })));
+    return drawn({ segments, region: { loops: this.loops, pick } }, callerSrc());
+  }
+}
+export function sketch(curves: Record<string, Profile | Profile[]>): Sketch {
+  return new Sketch(curves);
+}
+/** Sweeps, lofts and embosses take one outline. */
+function oneLoop(p: Profile, where: string) {
+  if (p.region) throw new Error(`${where}: takes one outline, not a sketch's profiles`);
 }
 function checkSteps(points: Pt[], where: string) {
   points.forEach((p, i) => {
@@ -501,6 +553,7 @@ export class Solid {
    */
   emboss(profile: Profile, face: string, depth: number, opts: { x?: Axis | Vec3; at?: Pt } = {}): Solid {
     if (!Number.isFinite(depth) || depth === 0) throw new Error(`emboss: depth must be a non-zero number, got ${depth}`);
+    oneLoop(profile, "emboss");
     return new Solid("emboss", { profile, face, depth, ...(opts.x && { x: toVec(opts.x) }), ...(opts.at && { at: opts.at }) }, [this]);
   }
   /**
@@ -629,6 +682,8 @@ export function revolve(profile: Profile, axis: Axis = "y", degrees = 360, on?: 
  * for each further rail segment.
  */
 export function railRevolve(profile: Profile, rail: Profile, on?: Plane | FaceRef): Solid {
+  oneLoop(profile, "railRevolve");
+  oneLoop(rail, "railRevolve");
   return new Solid("railRevolve", { profile, rail, on }, refInputs(on));
 }
 
@@ -687,6 +742,7 @@ export function helix(radius: number, pitch: number, height: number, opts: { lef
  */
 export function sweep(profile: Profile, along: Spine | Helix, opts: { x?: Axis | Vec3 } = {}): Solid {
   if (along instanceof Spine && along.segments.length === 0) throw new Error("sweep: the spine has no segments");
+  oneLoop(profile, "sweep");
   return new Solid("sweep", { profile, spine: along, x: opts.x && toVec(opts.x) }, []);
 }
 /**
@@ -695,6 +751,7 @@ export function sweep(profile: Profile, along: Spine | Helix, opts: { x?: Axis |
  */
 export function loft(sections: Array<{ profile: Profile; on: Plane | FaceRef }>, opts: { ruled?: boolean } = {}): Solid {
   if (sections.length < 2) throw new Error(`loft: needs at least 2 sections, got ${sections.length}`);
+  for (const sec of sections) oneLoop(sec.profile, "loft");
   return new Solid("loft", { sections, ruled: opts.ruled ?? false }, sections.flatMap((s) => refInputs(s.on)));
 }
 /** A surface: a value that features such as thicken and split use. Its normal is u cross v. */

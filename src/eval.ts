@@ -864,6 +864,7 @@ class Evaluator {
     const sketch = (name: string, p: Profile | OpenProfile, place: (q: Vec3) => Vec3, least?: number) => ({
       name, src: sketchSrc(p) ?? of.src,
       curves: lines("curve" in p ? this.segmentEdges({ segments: p.curve })
+        : p.region ? p.region.loops.flatMap(({ profile: l }) => k.getSubShapes(k.outerWire(this.loopFace(where, l, this.segmentEdges(l))), "edge"))
         : k.getSubShapes(k.outerWire(this.face(where, p, this.segmentEdges(p))), "edge"), place, least),
     });
     const spine = (name: string, s: Spine | Helix) => ({
@@ -2441,7 +2442,50 @@ class Evaluator {
     });
   }
 
+  /** The profile's face, or the faces picked from a sketch, as one face or a compound of them. */
   face(n: Where, p: Profile, edges: ShapeHandle[]) {
+    if (!p.region) return this.loopFace(n, p, edges);
+    const k = this.k;
+    const { loops, pick } = p.region;
+    let at = 0;
+    const faces = loops.map((l) => this.loopFace(n, l.profile, edges.slice(at, at += l.profile.segments.length)));
+    // Fusing keeps every region the outlines bound as its own face.
+    const cells = faces.length === 1 ? faces : k.getSubShapes(k.fuseAll(faces), "face");
+    const within = (f: ShapeHandle, q: Vec3) => k.distanceBetween(f, k.makeVertex(...q)) < 1e-7;
+    const ids = cells.map((c) => {
+      const q = this.interiorPoint(c);
+      return loops.filter((_, i) => within(faces[i]!, q)).map((l) => l.name);
+    });
+    const idOf = (names: string[]) => names.join("&") || "outside";
+    const picked = pick === "all" ? cells : cells.filter((c, i) => pick.some((want) => typeof want === "string"
+      ? sameSet(ids[i]!, want.split("&").map((x) => x.trim()))
+      : within(c, [want[0], want[1], 0])));
+    for (const want of pick === "all" ? [] : pick) {
+      const found = typeof want === "string"
+        ? ids.some((x) => sameSet(x, want.split("&").map((y) => y.trim())))
+        : cells.some((c) => within(c, [want[0], want[1], 0]));
+      if (!found) {
+        throw new CadError("BAD_PROFILE", `the sketch has no profile ${typeof want === "string" ? `"${want}"` : `at [${want}]`}`, n.src,
+          `Profiles: ${[...new Set(ids.map(idOf))].sort().join(", ")}`);
+      }
+    }
+    // Neighbors picked together become one face, with no wall between them, and split arcs join up again.
+    return k.unifySameDomain(picked.length === 1 ? picked[0]! : k.fuseAll(picked));
+  }
+
+  /** A point inside a face: the middle of its largest mesh triangle. */
+  interiorPoint(face: ShapeHandle): Vec3 {
+    const { positions: x, indices: t } = this.k.tessellate(face);
+    let best: Vec3 = [0, 0, 0], most = -1;
+    for (let i = 0; i < t.length; i += 3) {
+      const [a, b, c] = [t[i]!, t[i + 1]!, t[i + 2]!].map((j) => [x[3 * j]!, x[3 * j + 1]!, x[3 * j + 2]!] as Vec3) as [Vec3, Vec3, Vec3];
+      const area = Math.hypot(...cross(sub(b, a), sub(c, a)));
+      if (area > most) [best, most] = [scale(add(add(a, b), c), 1 / 3), area];
+    }
+    return best;
+  }
+
+  loopFace(n: Where, p: Profile, edges: ShapeHandle[]) {
     const k = this.k;
     let wire = k.makeWire(edges);
     for (const distance of p.offsets ?? []) {
@@ -2513,6 +2557,8 @@ class Evaluator {
     );
   }
 }
+
+const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every((x) => b.includes(x));
 
 /** "mount" matches "mount[2].side"; "mount[2]" and "mount[2].side" match themselves. */
 function matches(faceName: string, sel: string) {

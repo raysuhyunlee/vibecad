@@ -48,7 +48,7 @@
 - an imported file has no feature names, so its faces are `<feature>.face[i]` in file order; replacing the file can renumber them, so prefer selecting the whole feature, `edges.of("motor").curve("circle")`
 - STEP files are tracked in git, because `diff` builds revisions from git; saving one in the project rebuilds
 - a STEP file is also an entry: every command and the app open it directly as one part named after the file, with no ports and no TypeScript source
-- profiles: `polygon rect circle roundedRect path closedSpline offset`
+- profiles: `polygon rect circle roundedRect path closedSpline offset sketch`
 - `path(start)` builds a closed outline: `line(to) arc(center, to, ccw) forward(length) tangentArc(to) spline(through, { start, end }) tangentSpline(through, end) round(r) named(name) close()`; `open()` in place of `close()` ends it as an open curve, only for making surfaces
 - a spline passes through its points as one curve; an end with no given tangent takes the direction of a parabola through the nearest three points, and a spline to one point needs both tangents
 - a spline is a cubic with chord-length knots, as OCCT builds it, but vibe-cad scales each end tangent from the points at that end; OCCT scales the end tangent from the first points, which bulges the end
@@ -58,6 +58,10 @@
 - `offset(profile, distance)` moves an outline outward, or inward when negative, whichever way it was drawn; corners stay sharp, and offsets chain
 - an offset wall keeps the name of its nearest segment; the kernel can split an offset spline, so its wall gets `~2` and so on
 - an offset that leaves anything but one outline is `BAD_OFFSET`
+- `sketch({ name: outline, ... })` takes closed outlines, an array of them named `name[i]`, and splits the plane into the regions they bound, its profiles; a profile's id is the names of the loops it lies inside joined by `&`, in any order, so two overlapping circles `a` and `b` make `a`, `b` and `a&b`; pieces that share an id are picked together
+- `sk.profile(...ids)`, `sk.at(...points)` and `sk.all()` pick profiles as one profile for an extrude or revolve; picked neighbors are one face, with no wall between them; an id or point that picks nothing is `BAD_PROFILE`, and its hint lists the ids
+- a picked profile's walls are named for their loops: the loop's name for an outline of one segment, else `name.<segment name>` or `name.side[i]`
+- offset an outline before sketching it; sweep, loft, railRevolve and emboss take one outline; picked profiles apart make several solids, so they suit a cut tool, not a body
 - sketch planes: `plane(at, z, x)`; `extrude(profile, height, on)` and `revolve(profile, axis, degrees, on)` sketch on it and sweep along its +z, or turn about the sketch's own axis
 - `extrude(profile, height, on, { upTo, offset })` stops at the surface `upTo`, moved `offset` along its normal, as a pocket or pad up to a surface does: it keeps the prism where it lies before the surface along the extrude, so where the surface does not cover the profile nothing is kept, and a wall `edge` stands where it stops; the face on the surface takes the far cap's name; a height that stops short of the surface, or a prism wholly past it, is `BAD_SURFACE`; a nonzero offset is the surface thickened by it, with thicken's limits
 - a plane's sketch y is z cross x; without x, the sketch's x is world X projected onto the plane, or world Y when z is near X
@@ -395,3 +399,4 @@
 - 2026-12-04: a spline face's listed area and center come from the display mesh, and thickening finds renamed faces by their boxes, so the turtle shell builds in 6 s
 - 2026-12-04: `extrude` takes `upTo` and `offset`, to stop at a surface, so grooves follow a curved sheet in one feature
 - 2026-12-05: `thicken` fits its far side and walls as light cubics, so later booleans run several times faster
+- 2026-12-05: `sketch({...})` splits outlines into profiles named by the loops they lie inside, so a pattern of cuts is one extrude

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   assembly, box, check, circle, closedSpline, cone, cylinder, edges, extrude, helix, importStep, knurl, loft, mate, minClearance, motion, multiSection, noCollision, offset, onEdge, onFace, outerTangent, part, path,
-  plane, polygon, port, railRevolve, railRevolveSurface, rect, revolute, revolve, roundedRect, slider, sphere, spine, surface, sweep, thicken, thread, world,
+  plane, polygon, port, railRevolve, railRevolveSurface, rect, revolute, revolve, roundedRect, sketch, slider, sphere, spine, surface, sweep, thicken, thread, world,
 } from "../src/index.ts";
 import { build as buildModel, CadError, getKernel, type KeptFeature, type PartResult, type PartStore } from "../src/eval.ts";
 import type { Vec3 } from "../src/lang.ts";
@@ -512,6 +512,27 @@ test("offsets chain, make a wall with a cut, and refuse to use up or split an ou
   const dumbbell = polygon([[0, 0], [10, 0], [10, 4], [20, 4], [20, 0], [30, 0], [30, 10], [20, 10], [20, 6], [10, 6], [10, 10], [0, 10]]);
   await assert.rejects(eats(-3, dumbbell), (e: CadError) => e.code === "BAD_OFFSET");
   assert.throws(() => offset(rect(1, 1), 0), /non-zero/);
+});
+
+test("a sketch's outlines split it into profiles, picked by the loops they lie inside or by a point", async () => {
+  const sk = sketch({ a: circle(2), b: circle(2, [2, 0]), hole: circle(0.5, [-1, 0]) });
+  const lens = await facesOf(extrude(sk.profile("b&a"), 1).named("e"));
+  // Circles of radius r = 2 with centers d = 2 apart overlap in 2 r^2 acos(d / 2r) - (d / 2) sqrt(4 r^2 - d^2).
+  const lensArea = 8 * Math.acos(0.5) - Math.sqrt(12);
+  closeTo(lens.volume, lensArea, 1e-3);
+  assert.deepEqual(lens.faces.map((f) => f.id).sort(), ["e.a", "e.b", "e.bottom", "e.top"]);
+  // Neighbors picked together are one face; the hole is left out, and a point picks it alone.
+  const both = await facesOf(extrude(sk.profile("a", "a&b"), 1));
+  closeTo(both.volume, 4 * Math.PI - Math.PI / 4, 1e-3);
+  closeTo((await facesOf(extrude(sk.at([-1, 0]), 1))).volume, Math.PI / 4, 1e-3);
+  closeTo((await facesOf(extrude(sk.all(), 1))).volume, 2 * 4 * Math.PI - lensArea, 1e-3);
+  // Arrays are numbered; an outline of several segments names its walls under its own name.
+  const plate = sketch({ outer: rect(20, 10), bore: [circle(1, [-5, 0]), circle(1, [5, 0])] });
+  const holed = await facesOf(extrude(plate.profile("outer"), 1).named("p"));
+  closeTo(holed.volume, 200 - 2 * Math.PI, 1e-3);
+  assert.ok(["p.bore[0]", "p.bore[1]", "p.outer.side[0]"].every((id) => holed.faces.some((f) => f.id === id)));
+  await assert.rejects(build(part("P", () => extrude(sk.profile("b&hole"), 1))()), (e: CadError) => /no profile "b&hole"/.test(e.message) && e.hint!.includes("a&b, a&hole, b"));
+  assert.throws(() => sweep(sk.all(), spine([0, 0, 0]).line([0, 0, 5])), /one outline/);
 });
 
 test("a spline passes through its points, names its wall, and hands its tangent to the next step", async () => {
