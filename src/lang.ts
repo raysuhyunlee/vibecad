@@ -603,9 +603,18 @@ export function onFace(solid: Solid, face: string, opts: { x?: Axis | Vec3; at?:
 }
 const refInputs = (on: Plane | FaceRef | undefined) => (on && "face" in on ? [on.solid] : []);
 
-/** Faces: top, bottom, and per profile segment its name or side[i]. Extrudes along the plane's +z, by default world Z from z=0. */
-export function extrude(profile: Profile, height: number, on?: Plane | FaceRef): Solid {
-  return new Solid("extrude", { profile, height, on }, refInputs(on));
+/**
+ * Faces: top, bottom, and per profile segment its name or side[i]. Extrudes along the plane's +z, by default world Z from z=0.
+ * With upTo, it stops at the surface, moved offset along its normal: height must reach past it, and the far cap, on the surface, keeps its name.
+ */
+export function extrude(profile: Profile, height: number, on?: Plane | FaceRef, opts: { upTo?: Surface; offset?: number } = {}): Solid {
+  const { upTo, offset = 0 } = opts;
+  if (!upTo) {
+    if (opts.offset !== undefined) throw new Error("extrude: offset needs upTo");
+    return new Solid("extrude", { profile, height, on }, refInputs(on));
+  }
+  if (!Number.isFinite(offset)) throw new Error(`extrude: offset must be a number, got ${offset}`);
+  return new Solid("extrude", { profile, height, on, surface: upTo, offset }, [...new Set([...refInputs(on), ...upTo.inputs])]);
 }
 /** Faces: start, end when not a full turn, and per profile segment its name or side[i]. The axis is in the sketch's own axes. */
 export function revolve(profile: Profile, axis: Axis = "y", degrees = 360, on?: Plane | FaceRef): Solid {

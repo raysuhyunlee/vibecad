@@ -465,3 +465,78 @@ export function blendSections(
     if (badV) nv *= 2;
   }
 }
+
+/** A knot the fit must have, where the surface may bend less smoothly; twice where only its slope is continuous. */
+export type Break = { t: number; twice: boolean };
+
+/**
+ * A bicubic net through a surface given by its points over [0, 1] in u and v, within tol. Its knots start at the breaks
+ * on each axis, where the surface may bend less smoothly, and each span is halved until the net is close enough between
+ * its sites. Undefined when it would take more than MAX_SPANS halvings.
+ */
+export function fitGrid(point: (u: number, v: number) => Vec3, breaksU: Break[], breaksV: Break[], tol: number): SectionSurface | undefined {
+  const axis = (breaks: Break[]) => {
+    const inner = [...breaks].sort((a, b) => a.t - b.t).filter((b, i, all) => b.t > 1e-9 && b.t < 1 - 1e-9 && (!i || b.t - all[i - 1]!.t > 1e-9));
+    const stops = [0, ...inner.map((b) => b.t), 1], twice = new Set(inner.filter((b) => b.twice).map((b) => b.t));
+    return (m: number) => {
+      const knots = [0, 0, 0, 0], middles: number[] = [];
+      stops.slice(1).forEach((b, i) => {
+        const a = stops[i]!;
+        for (let q = 1; q <= m; q++) {
+          middles.push(a + ((b - a) * (q - 0.5)) / m);
+          if (q < m) knots.push(a + ((b - a) * q) / m);
+          else if (b < 1) knots.push(...(twice.has(b) ? [b, b] : [b]));
+        }
+      });
+      knots.push(1, 1, 1, 1);
+      const count = knots.length - 4;
+      const sites = Array.from({ length: count }, (_, i) => (knots[i + 1]! + knots[i + 2]! + knots[i + 3]!) / 3);
+      return { knots, count, sites, middles, row: (t: number) => [...basis(knots, count, 3, t)] };
+    };
+  };
+  const axisU = axis(breaksU), axisV = axis(breaksV);
+  const mix = (w: number[], data: Vec3[]) => data.reduce((sum, p, i) => (w[i] ? add(sum, p, w[i]) : sum), [0, 0, 0] as Vec3);
+  for (let mu = 1, mv = 1; ; ) {
+    const U = axisU(mu), V = axisV(mv);
+    const half = banded(U.sites.map(U.row), U.sites.map((u) => V.sites.flatMap((v) => point(u, v))));
+    const full = banded(V.sites.map(V.row), V.sites.map((_, j) => half.flatMap((r) => r.slice(3 * j, 3 * j + 3))));
+    const net = U.sites.map((_, i) => full.map((r) => r.slice(3 * i, 3 * i + 3) as Vec3));
+    const miss = (a: number[], b: number[]) => {
+      const rowsV = b.map(V.row);
+      return Math.max(...a.map((u) => {
+        const bu = U.row(u), col = rowsV.map((bv) => bu.reduce((sum, w, i) => (w ? add(sum, mix(bv, net[i]!), w) : sum), [0, 0, 0] as Vec3));
+        return Math.max(...b.map((v, j) => len(sub(col[j]!, point(u, v)))));
+      }));
+    };
+    const eu = miss(U.middles, V.sites), ev = miss(U.sites, V.middles);
+    const badU = eu > tol / 2, badV = ev > tol / 2;
+    if (!badU && !badV) return { net, degree: [3, 3], knots: [U.knots, V.knots] };
+    if ((badU && U.count > 1000) || (badV && V.count > 1000)) return undefined;
+    // The error falls as the fourth power of the span, so the first miss tells how many more it takes.
+    const more = (e: number) => 2 ** Math.max(1, Math.ceil(Math.log2((e / (tol / 4)) ** 0.25)));
+    if (badU) mu *= more(eu);
+    if (badV) mv *= more(ev);
+  }
+}
+
+/**
+ * Solves a cubic B-spline's collocation at its Greville sites: each row has its few nonzero entries together, and the
+ * matrix is totally positive, so elimination needs no pivoting and stays within the band.
+ */
+function banded(A: number[][], B: number[][]): number[][] {
+  const n = A.length, M = A.map((r) => [...r]), R = B.map((r) => [...r]), sides = B[0]!.length;
+  const last = M.map((r) => r.findLastIndex((x) => x !== 0));
+  for (let c = 0; c < n; c++) {
+    for (let r = c + 1; r < n && M[r]![c] !== 0 && r <= c + 4; r++) {
+      const f = M[r]![c]! / M[c]![c]!;
+      for (let j = c; j <= last[c]!; j++) M[r]![j]! -= f * M[c]![j]!;
+      last[r] = Math.max(last[r]!, last[c]!);
+      for (let j = 0; j < sides; j++) R[r]![j]! -= f * R[c]![j]!;
+    }
+  }
+  for (let c = n - 1; c >= 0; c--) {
+    for (let j = c + 1; j <= last[c]!; j++) for (let d = 0; d < sides; d++) R[c]![d]! -= M[c]![j]! * R[j]![d]!;
+    for (let d = 0; d < sides; d++) R[c]![d]! /= M[c]![c]!;
+  }
+  return R;
+}

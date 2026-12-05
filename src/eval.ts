@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { BooleanOp, JoinType, OcctKernel, SweepMode, TransitionMode, type EvolutionData, type LabelTag, type ShapeHandle } from "occt-wasm";
 import { netCoords } from "./net.ts";
-import { blendSections, FIT, meet, Track, type SectionSurface, type Support } from "./sections.ts";
+import { blendSections, FIT, fitGrid, meet, Track, type SectionSurface, type Support } from "./sections.ts";
 import { interpolatePeriodic, interpolateWithTangents, reversed, smoothPieces, type Nurbs } from "./spline.ts";
 import {
   BODY, EdgeSel, Instance, isWorld, MultiSection, NetSurface, originOf, RailRevolveSurface, sketchSrc, Solid, Spine, SurfaceOp, world,
@@ -1532,8 +1532,8 @@ class Evaluator {
       shape = f;
     }
     this.sound(n, shape, "The thickness may be more than the surface's tightest bend, against the normal for a negative thickness. Use a smaller thickness or a gentler surface.");
-    if (s instanceof RailRevolveSurface) return this.withoutOffsets(n, this.tagSheet(n, shape, s, thickness));
-    if (s instanceof SurfaceOp) return this.withoutOffsets(n, this.tagShell(n, shape, s, thickness));
+    if (s instanceof RailRevolveSurface) return this.withoutOffsets(n, this.tagSheet(n, shape, s, thickness), thickness);
+    if (s instanceof SurfaceOp) return this.withoutOffsets(n, this.tagShell(n, shape, s, thickness), thickness);
     const at = (u: number, v: number) => k.makeVertex(...tuple(k.pointOnSurface(f, u, v)));
     const walls: Array<[string, ShapeHandle]> = [["u0", at(0, 0.5)], ["u1", at(1, 0.5)], ["v0", at(0.5, 0)], ["v1", at(0.5, 1)]];
     const own = thickness > 0 ? "bottom" : "top", far = thickness > 0 ? "top" : "bottom";
@@ -1549,7 +1549,163 @@ class Evaluator {
       else name = walls.reduce((a, b) => (k.distanceBetween(face, b[1]) < k.distanceBetween(face, a[1]) ? b : a))[0];
       tags.set(this.hash(face), { name: `${n.name}.${name}`, node: n });
     }
-    return this.withoutOffsets(n, { shape, tags });
+    return this.withoutOffsets(n, { shape, tags }, thickness);
+  }
+
+  /**
+   * A thickened solid's faces with its far side made light: each offset face fitted as a bicubic net on its own face's
+   * knots, each curved edge of the far side interpolated as a cubic, and each wall from a curved edge ruled again
+   * between its two long edges. The kernel's own conversion gives degree 14 and hundreds of poles, which slows every
+   * later boolean. Undefined where a face cannot be fitted.
+   */
+  lightFarSide(shape: ShapeHandle, thickness: number): ShapeHandle[] | undefined {
+    const k = this.k, faces = this.faces(shape), tol = FIT, t = Math.abs(thickness), len = (a: Vec3) => Math.hypot(...a);
+    const isFar = faces.map((f) => k.surfaceType(f) === "offset");
+    const edgesOf = (f: ShapeHandle) => k.getSubShapes(f, "edge").filter((x) => k.curveLength(x) > 1e-7);
+    const farEdges = new Set(faces.flatMap((f, i) => (isFar[i] ? edgesOf(f).map((x) => this.hash(x)) : [])));
+    const own = faces.filter((f, i) => !isFar[i] && k.surfaceType(f) === "bspline" && edgesOf(f).every((x) => !farEdges.has(this.hash(x))));
+    const rebuilt = new Map<number, ShapeHandle>(), points: Vec3[] = [];
+    /** The index of the shared point within 0.001 of p, added when there is none. */
+    const key = (p: Vec3) => {
+      const i = points.findIndex((c) => len(sub(c, p)) < 1e-3);
+      return i >= 0 ? i : points.push(p) - 1;
+    };
+    const sample = (x: ShapeHandle, count: number) => {
+      const { first, last } = k.curveParameters(x);
+      return Array.from({ length: count + 1 }, (_, i) => tuple(k.curvePointAtParam(x, first + ((last - first) * i) / count)));
+    };
+    const light = (x: ShapeHandle) => {
+      const h = this.hash(x);
+      if (["line", "circle"].includes(k.curveType(x))) return x;
+      let made = rebuilt.get(h);
+      if (made) return made;
+      const closed = k.curveIsClosed(x);
+      // Its ends are shared with the edges beside it, exactly: the kernel's vertices can be apart by their tolerance.
+      const snap = (p: Vec3) => points[key(p)]!;
+      for (let count = 16; count <= 2048; count *= 2) {
+        const pts = sample(x, count);
+        pts[0] = snap(pts[0]!);
+        pts[count] = snap(pts[count]!);
+        made = closed ? k.interpolatePoints(pts.slice(0, -1).map(vec), true) : k.interpolatePoints(pts.map(vec));
+        const mids = sample(x, 2 * count).filter((_, i) => i % 2 === 1);
+        if (mids.every((p) => k.distanceBetween(k.makeVertex(...p), made!) < tol / 2)) break;
+        if (count === 2048) return undefined;
+      }
+      rebuilt.set(h, made!);
+      return made!;
+    };
+    /** Face f's wires with light edges, in order and each the way f uses it, bounding the surface of on. */
+    const onSurface = (on: ShapeHandle, f: ShapeHandle) => {
+      const wire = (w: ShapeHandle) => {
+        // Each edge the way the face runs it, from end to end.
+        const runs = k.iterShapes(w).filter((x) => k.curveLength(x) > 1e-7).map((x) => {
+          const lit = light(x);
+          if (!lit) throw new Error("an edge could not be fitted");
+          const edge = k.shapeOrientation(x) === "reversed" ? k.reverseShape(lit) : lit;
+          const { first, last } = k.curveParameters(lit);
+          let [a, b] = [first, last].map((q) => key(tuple(k.curvePointAtParam(lit, q))));
+          if (k.shapeOrientation(x) === "reversed") [a, b] = [b, a];
+          return { edge, a: a!, b: b! };
+        });
+        // The kernel keeps a wire's edges in no set order, and makeWire takes them one after another, so they are chained
+        // into one loop: a walk that, stuck, splices in the loops it skipped.
+        const unused = new Set(runs.map((_, i) => i)), loop: number[] = [], stack: number[] = [];
+        let at = runs[0]!.a;
+        for (;;) {
+          const next = [...unused].find((i) => runs[i]!.a === at);
+          if (next !== undefined) {
+            unused.delete(next);
+            stack.push(next);
+            at = runs[next]!.b;
+          } else if (stack.length) {
+            const done = stack.pop()!;
+            loop.push(done);
+            at = runs[done]!.a;
+          } else break;
+        }
+        if (unused.size) throw new Error("a wire does not close");
+        return k.makeWire(loop.reverse().map((i) => runs[i]!.edge));
+      };
+      const outer = k.outerWire(f);
+      const holes = k.getSubShapes(f, "wire").filter((w) => !k.isSame(w, outer)).map(wire);
+      const made = k.makeFaceOnSurface(on, wire(outer));
+      // The light edges have no curves on the new surface yet; fixing adds them.
+      return k.fixShape(holes.length ? k.addHolesInFace(made, holes) : made);
+    };
+    const out: ShapeHandle[] = [];
+    for (const [i, f] of faces.entries()) {
+      if (isFar[i]) {
+        const b = k.uvBounds(f);
+        const at = (u: number, v: number) => tuple(k.pointOnSurface(f, b.uMin + (b.uMax - b.uMin) * u, b.vMin + (b.vMax - b.vMin) * v));
+        // The face it is offset from: one whose points at the same parameters are all the thickness away.
+        const probes: Array<[number, number]> = [[0.3, 0.4], [0.6, 0.7], [0.5, 0.2]];
+        const base = own.find((o) => probes.every(([u, v]) => {
+          const ob = k.uvBounds(o), uu = b.uMin + (b.uMax - b.uMin) * u, vv = b.vMin + (b.vMax - b.vMin) * v;
+          if (uu < ob.uMin - 1e-9 || uu > ob.uMax + 1e-9 || vv < ob.vMin - 1e-9 || vv > ob.vMax + 1e-9) return false;
+          return Math.abs(len(sub(tuple(k.pointOnSurface(o, uu, vv)), at(u, v))) - t) < 1e-6;
+        }));
+        if (!base) return undefined;
+        const data = k.surfaceData(base);
+        if (data.kind !== "bspline") return undefined;
+        // An offset's curvature jumps at every knot of its base, even where the base's does not, so each is doubled.
+        const breaks = (knots: number[], lo: number, hi: number) =>
+          knots.flatMap((x) => (x > lo && x < hi ? [{ t: (x - lo) / (hi - lo), twice: true }] : []));
+        const fit = fitGrid(at, breaks(data.bspline.knotsU, b.uMin, b.uMax), breaks(data.bspline.knotsV, b.vMin, b.vMax), tol);
+        if (!fit) return undefined;
+        const spread = (ks: number[], lo: number, hi: number) => {
+          const each = ks.filter((x, q) => !q || x !== ks[q - 1]);
+          return { knots: each.map((x) => lo + (hi - lo) * x), mults: each.map((x) => ks.filter((y) => y === x).length) };
+        };
+        const [u, v] = [spread(fit.knots[0], b.uMin, b.uMax), spread(fit.knots[1], b.vMin, b.vMax)];
+        const surf = k.nurbsSurface({
+          degreeU: 3, degreeV: 3, poles: fit.net.map((r) => r.map((p) => vec(p))),
+          knotsU: u.knots, knotsV: v.knots, multiplicitiesU: u.mults, multiplicitiesV: v.mults,
+        });
+        out.push(onSurface(surf, f));
+        continue;
+      }
+      // A wall from a curved far edge, ruled again between that edge and the long edge across from it.
+      const es = edgesOf(f), far = es.find((x) => farEdges.has(this.hash(x)) && !["line", "circle"].includes(k.curveType(x)));
+      if (!far) {
+        out.push(f);
+        continue;
+      }
+      const nears = es.filter((x) => !farEdges.has(this.hash(x)));
+      if (!nears.length) {
+        // A far face the kernel kept exact, such as a plane: the same surface inside the light edges.
+        out.push(onSurface(f, f));
+        continue;
+      }
+      // Across from the far edge: the side edges each share an end with it.
+      const endKeys = (x: ShapeHandle) => [k.curveParameters(x).first, k.curveParameters(x).last].map((q) => key(tuple(k.curvePointAtParam(x, q))));
+      const farKeys = endKeys(far), near = nears.find((x) => endKeys(x).every((q) => !farKeys.includes(q)));
+      if (!near) return undefined;
+      let lit = light(far);
+      if (!lit) return undefined;
+      const endsOf = (x: ShapeHandle) => [k.curveParameters(x).first, k.curveParameters(x).last].map((q) => tuple(k.curvePointAtParam(x, q))) as [Vec3, Vec3];
+      // Paired end to end the shorter way round, which holds for an edge shorter than the thickness too. The kernel's
+      // loft guesses by the nearest end alone, so the wall is ruled here: straight across, from point to point at the same share of each edge.
+      const [n0, n1] = endsOf(near), [f0, f1] = endsOf(lit), flip = len(sub(f1, n0)) + len(sub(f0, n1)) < len(sub(f0, n0)) + len(sub(f1, n1));
+      const along = (x: ShapeHandle, q: number) => {
+        const { first, last } = k.curveParameters(x);
+        return tuple(k.curvePointAtParam(x, first + (last - first) * q));
+      };
+      const wall = fitGrid((u, v) => {
+        const a = along(near, u), b = along(lit!, flip ? 1 - u : u);
+        return [a[0] + (b[0] - a[0]) * v, a[1] + (b[1] - a[1]) * v, a[2] + (b[2] - a[2]) * v];
+      }, [], [], tol / 4);
+      if (!wall) return undefined;
+      const spread = (ks: number[]) => {
+        const each = ks.filter((x, q) => !q || x !== ks[q - 1]);
+        return { knots: each, mults: each.map((x) => ks.filter((y) => y === x).length) };
+      };
+      const [wu, wv] = [spread(wall.knots[0]), spread(wall.knots[1])];
+      out.push(k.nurbsSurface({
+        degreeU: 3, degreeV: 3, poles: wall.net.map((r) => r.map((p) => vec(p))),
+        knotsU: wu.knots, knotsV: wv.knots, multiplicitiesU: wu.mults, multiplicitiesV: wv.mults,
+      }));
+    }
+    return out;
   }
 
   /**
@@ -1557,21 +1713,35 @@ class Evaluator {
    * spans, by a quarter of the volume or more. The kernel fits them, and turns planes into NURBS too, so those are
    * made again as planes on the same edges.
    */
-  withoutOffsets(n: Solid, e: Evaluated): Evaluated {
+  withoutOffsets(n: Solid, e: Evaluated, thickness: number): Evaluated {
     const k = this.k, before = this.faces(e.shape);
     if (before.every((f) => k.surfaceType(f) !== "offset")) return e;
-    const after = this.faces(k.generalTransform(e.shape, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]));
-    if (before.length !== after.length) throw new Error(`the converted solid has ${after.length} faces, not ${before.length}`);
-    const faces = after.map((f, i) => {
-      if (k.surfaceType(before[i]!) !== "plane") return f;
-      const outer = k.outerWire(f), holes = k.getSubShapes(f, "wire").filter((w) => !k.isSame(w, outer));
-      const flat = k.makeFaceOnSurface(before[i]!, outer);
-      return holes.length ? k.addHolesInFace(flat, holes) : flat;
-    });
-    const sewn = k.sewAndSolidify(faces, 1e-6);
-    let shape = meshVolume(k, sewn) < 0 ? k.makeSolid(k.reverseShape(k.getSubShapes(sewn, "shell")[0]!)) : sewn;
-    // Converting can leave the edge of no length at a dome's top invalid.
-    if (!k.isValid(shape)) shape = k.fixShape(shape);
+    const solidOf = (faces: ShapeHandle[], tolerance = 1e-6) => {
+      const sewn = k.sewAndSolidify(faces, tolerance);
+      const shape = meshVolume(k, sewn) < 0 ? k.makeSolid(k.reverseShape(k.getSubShapes(sewn, "shell")[0]!)) : sewn;
+      // Converting can leave the edge of no length at a dome's top invalid.
+      return k.isValid(shape) ? shape : k.fixShape(shape);
+    };
+    let shape: ShapeHandle | undefined;
+    try {
+      const light = this.lightFarSide(e.shape, thickness);
+      // The light edges end where the kernel's did, within its edge tolerance.
+      if (light) shape = solidOf(light, FIT);
+      if (shape && (!k.isValid(shape) || k.getSubShapes(shape, "solid").length !== 1 || this.faces(shape).length !== before.length)) shape = undefined;
+    } catch {
+      shape = undefined;
+    }
+    // Else the kernel's own conversion, heavy but sure.
+    if (!shape) {
+      const after = this.faces(k.generalTransform(e.shape, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]));
+      if (before.length !== after.length) throw new Error(`the converted solid has ${after.length} faces, not ${before.length}`);
+      shape = solidOf(after.map((f, i) => {
+        if (k.surfaceType(before[i]!) !== "plane") return f;
+        const outer = k.outerWire(f), holes = k.getSubShapes(f, "wire").filter((w) => !k.isSame(w, outer));
+        const flat = k.makeFaceOnSurface(before[i]!, outer);
+        return holes.length ? k.addHolesInFace(flat, holes) : flat;
+      }));
+    }
     this.sound(n, shape, "The kernel could not turn the far side into NURBS. Use a smaller thickness or a gentler surface.");
     // Sewing can reorder the faces, so each is found by a point inside it: among the faces whose box holds the point,
     // the nearest, since an exact distance to a spline face is slow.
@@ -1676,6 +1846,49 @@ class Evaluator {
       tags.set(h, { name: `${n.name}.${name}`, node: n });
     }
     return { shape, tags };
+  }
+
+  /**
+   * An extrude stopped at a surface, moved offset along its normal: what is kept is the prism where it lies before the
+   * surface, each face of it swept back against the extrude direction dir, so where the surface does not reach, nothing is.
+   * Faces on the prism keep its names; faces on the surface take the far cap's, and walls where it stops are edge.
+   */
+  upTo(n: Solid, prism: Evaluated, s: Surface, offset: number, [, far]: [string, string], dir: Vec3): Evaluated {
+    const k = this.k;
+    let faces: ShapeHandle[];
+    if (offset === 0) faces = this.faces(this.surfaceShape(s));
+    else {
+      // The far skin of the surface thickened by offset, as NURBS.
+      const side = offset > 0 ? "top" : "bottom", thick = this.thicken(n, s, offset), prefix = `${n.name}.${side}`;
+      faces = this.faces(thick.shape).filter((f) => {
+        const name = thick.tags.get(this.hash(f))!.name;
+        return name === prefix || name.startsWith(`${prefix}.`) || name.startsWith(`${prefix}[`);
+      });
+    }
+    const reach = [prism.shape, ...faces].map((x) => k.getBoundingBox(x)).reduce((d, b) => d + Math.hypot(b.xmax - b.xmin, b.ymax - b.ymin, b.zmax - b.zmin), 0);
+    const back = scale(dir, -2 * reach);
+    // Swept as one sewn sheet, a solid per face sharing walls, made one by dropping the shared walls: fusing them takes minutes.
+    let before = k.extrude(faces.length === 1 ? faces[0]! : k.sew(faces, 1e-6), back[0], back[1], back[2]);
+    const cells = k.getSubShapes(before, "solid");
+    if (cells.length > 1) {
+      const count = new Map<number, number>();
+      const all = cells.flatMap((c) => this.faces(c));
+      for (const f of all) count.set(this.hash(f), (count.get(this.hash(f)) ?? 0) + 1);
+      before = k.sewAndSolidify(all.filter((f, i) => count.get(this.hash(f)) === 1 && all.findIndex((g) => this.hash(g) === this.hash(f)) === i), 1e-6);
+    }
+    const ev = k.booleanOp(BooleanOp.Common, [prism.shape], [before], { inputFaceHashes: this.hashes([prism]), hashUpperBound: HASH_BOUND });
+    const fail = (msg: string) => new CadError("BAD_SURFACE", msg, n.src, "Make height reach past the surface wherever the surface lies over the profile.");
+    if (!this.faces(ev.result).length) throw fail("no part of the extrude lies before the upTo surface");
+    const r = this.track(n, ev.result, ev, [prism]);
+    const tags = new Map<number, Tag>();
+    for (const [h, t] of r.tags) {
+      if (t.name === `${n.name}.${far}`) throw fail("the extrude stops short of the upTo surface");
+      if (t.node !== n || t.name !== n.name) { tags.set(h, t); continue; }
+      const f = this.faces(ev.result).find((x) => this.hash(x) === h)!, p = k.projectPointOnFace(f, vec(this.pointOn(f)));
+      const at = k.makeVertex(p.x, p.y, p.z);
+      tags.set(h, { name: `${n.name}.${faces.some((g) => k.distanceBetween(g, at) < 1e-6) ? far : "edge"}`, node: n });
+    }
+    return { shape: ev.result, tags };
   }
 
   /** Cuts away the prism of the surface swept along its mean normal, to the far side of the solid. */
@@ -1800,9 +2013,13 @@ class Evaluator {
         return this.primitive(n, this.knurl(n, a));
       case "thread":
         return this.primitive(n, this.thread(n, a));
-      case "extrude":
-        return this.onPlane(n, this.swept(n, a.profile, [a.height > 0 ? "bottom" : "top", a.height > 0 ? "top" : "bottom"], (f) =>
-          k.extrudeWithHistory(f, 0, 0, a.height, [], HASH_BOUND)), this.sketchPlane(n, a.on));
+      case "extrude": {
+        const caps: [string, string] = [a.height > 0 ? "bottom" : "top", a.height > 0 ? "top" : "bottom"];
+        const on = this.sketchPlane(n, a.on);
+        const prism = this.onPlane(n, this.swept(n, a.profile, caps, (f) =>
+          k.extrudeWithHistory(f, 0, 0, a.height, [], HASH_BOUND)), on);
+        return a.surface ? this.upTo(n, prism, a.surface, a.offset, caps, scale(norm(on?.z ?? [0, 0, 1]), Math.sign(a.height))) : prism;
+      }
       case "revolve":
         return this.onPlane(n, this.swept(n, a.profile, ["start", "end"], (f) =>
           k.revolveWithHistory(f, { point: vec([0, 0, 0]), direction: vec(a.axis) }, a.degrees * DEG, [], HASH_BOUND)), this.sketchPlane(n, a.on));

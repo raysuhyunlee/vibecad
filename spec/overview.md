@@ -59,6 +59,7 @@
 - an offset wall keeps the name of its nearest segment; the kernel can split an offset spline, so its wall gets `~2` and so on
 - an offset that leaves anything but one outline is `BAD_OFFSET`
 - sketch planes: `plane(at, z, x)`; `extrude(profile, height, on)` and `revolve(profile, axis, degrees, on)` sketch on it and sweep along its +z, or turn about the sketch's own axis
+- `extrude(profile, height, on, { upTo, offset })` stops at the surface `upTo`, moved `offset` along its normal, as a pocket or pad up to a surface does: it keeps the prism where it lies before the surface along the extrude, so where the surface does not cover the profile nothing is kept, and a wall `edge` stands where it stops; the face on the surface takes the far cap's name; a height that stops short of the surface, or a prism wholly past it, is `BAD_SURFACE`; a nonzero offset is the surface thickened by it, with thicken's limits
 - a plane's sketch y is z cross x; without x, the sketch's x is world X projected onto the plane, or world Y when z is near X
 - face names are the same on any plane
 - sketching on a face: `onFace(solid, face, { x, at })` works wherever a plane does, and stays on the face when the solid's dimensions change
@@ -79,7 +80,7 @@
 - `surface(net, { degree, weights })` is a freeform NURBS surface from a grid of control points, `net[i][j]` with i along u and j along v; it passes through the four corners and is pulled toward the other points, harder with a larger weight; degree is per direction, default cubic or less, and knots are uniform; the normal is u cross v
 - `surface.named(name)` names it; the name is not part of a feature's key
 - a surface is a value, not a solid: `thicken(surface, thickness)` makes it a solid along the normal, or against it when negative, with faces `top` on the normal's side, `bottom`, and a wall per net edge, `u0 u1 v0 v1`; one as thick as or thicker than the surface's tightest bend toward the side it grows is `BAD_SHAPE`, with the radius and place, since its far side would fold over itself; the bend is sampled on a grid over each face, so a fold narrower than the grid can pass
-- the far side of a thickened surface is fitted as NURBS, within about 0.00001 mm where it was measured, and planes stay planes; the kernel's own offset faces give wrong volumes where the surface has many spans
+- the far side of a thickened surface is fitted as bicubic NURBS within 0.0001 mm, on its own face's knots doubled, since an offset's curvature jumps there; its curved edges are cubics and the walls from them are ruled again, and planes stay planes; the kernel's own offset faces give wrong volumes where the surface has many spans, and its conversion gives degree 14 and hundreds of poles, which slow every later boolean several times; where the fit fails, the kernel's conversion is used
 - `thicken` takes only a surface that is tangent-continuous to 0.1 degree, and curvature need not match; one with a crease is `BAD_SURFACE`, with its angle and place: between faces, at a kink in a degree 1 net, or at the tip where a section reaches the axis at a slope; showing a surface and `split` allow creases
 - a crease within 0.1 degree is kept, not smoothed, and parts or overlaps the far side by about the thickness times the angle in radians, 0.0035 mm at 2 mm; the kernel can still fail on one, which is `BAD_SHAPE`
 - `multiSection([a, b, ...], { guides })` is a surface through two or more open section curves in order, following the guides; a curve is a `spine` or `onEdge(solid, edges, { tangent })`, the solid's selected edges as one chain; u runs along the sections and v from the first to the last
@@ -340,7 +341,6 @@
 - not yet verified: how close the agent places asked dims on real photos and sketches
 - wip: npm distribution. Node will not strip types under `node_modules`, so vibecad runs from this repo today; a release needs compiled output
 - not yet verified: identical geometry across macOS, Linux and Windows; large assemblies; real microphone input; a successful codex turn
-- later: `thicken` could build its far side and walls as NURBS itself, instead of converting the kernel's offset faces and sewing them again; faces would keep their names without being found again, but it means doing the kernel's trimming and joining; worth it if conversion or renaming fails or grows slow
 
 ## revision history
 
@@ -393,3 +393,5 @@
 - 2026-12-04: `thicken` refuses a surface that bends tighter than the thickness toward the side it grows, which used to fold its far side silently
 - 2026-12-04: reported volumes come from the display mesh, and `CUT_NO_EFFECT` from the cut's faces, so a shell of spline faces builds about three times faster
 - 2026-12-04: a spline face's listed area and center come from the display mesh, and thickening finds renamed faces by their boxes, so the turtle shell builds in 6 s
+- 2026-12-04: `extrude` takes `upTo` and `offset`, to stop at a surface, so grooves follow a curved sheet in one feature
+- 2026-12-05: `thicken` fits its far side and walls as light cubics, so later booleans run several times faster

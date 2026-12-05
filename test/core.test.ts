@@ -609,17 +609,20 @@ test("a rail revolve follows its rail, and on a circle matches a revolve", async
   await assert.rejects(fail(() => railRevolve(dome, circle(5, [50, 0]))), (e: CadError) => e.code === "BAD_RAIL");
 });
 
+// A thickened surface's far side is fitted within 0.0001 mm, so a volume can be off by that over the area.
+const FAR_SIDE = 0.05;
+
 test("a rail revolve surface thickens evenly around any rail, with named skins and walls", async () => {
   const names = (m: { faces: Array<{ name: string }> }) => [...new Set(m.faces.map((f) => f.name))].sort();
   // Upright on a circle it is a pipe. Drawn upward, its normal faces out.
   const pipe = railRevolveSurface(path([30, 0]).line([30, 10]).open(), circle(30));
   const out = await facesOf(thicken(pipe, 1).named("t"));
-  closeTo(out.volume, Math.PI * (31 ** 2 - 30 ** 2) * 10, 1e-3);
+  closeTo(out.volume, Math.PI * (31 ** 2 - 30 ** 2) * 10, FAR_SIDE);
   assert.deepEqual(names(out), ["t.bottom", "t.end", "t.start", "t.top"]);
   for (const f of out.faces) if (f.name === "t.start" || f.name === "t.end") closeTo(f.center[2], f.name === "t.start" ? 0 : 10);
-  closeTo((await facesOf(thicken(pipe, -1))).volume, Math.PI * (30 ** 2 - 29 ** 2) * 10, 1e-3);
+  closeTo((await facesOf(thicken(pipe, -1))).volume, Math.PI * (30 ** 2 - 29 ** 2) * 10, FAR_SIDE);
   const down = railRevolveSurface(path([30, 10]).line([30, 0]).open(), circle(30));
-  closeTo((await facesOf(thicken(down, 1))).volume, Math.PI * (30 ** 2 - 29 ** 2) * 10, 1e-3);
+  closeTo((await facesOf(thicken(down, 1))).volume, Math.PI * (30 ** 2 - 29 ** 2) * 10, FAR_SIDE);
   // An arc drawn clockwise runs the same way as its path.
   const bulge = railRevolveSurface(path([30, 0]).arc([20, 5], [30, 10]).open(), circle(30));
   const pinch = railRevolveSurface(path([30, 0]).arc([40, 5], [30, 10], false).open(), circle(30));
@@ -760,6 +763,23 @@ test("a rail revolve surface follows its plane or face, shows as a sheet, and sp
   await assert.rejects(fail(() => block.split(railRevolveSurface(path([30, 0]).line([30, 10]).line([0, 10]).open(), circle(30)))), code("BAD_SURFACE", /cross it once/));
 
   await assert.rejects(fail(() => thicken(railRevolveSurface(path([20, 0]).line([20, 10]).open(), circle(30)), 1)), code("BAD_PROFILE", /touch the rail/));
+  // An extrude down from above stops at the dome, or a set depth under it, so cutting it pockets the dome evenly.
+  const shell = thicken(low, -3).named("shell");
+  const sq = rect(10, 10), above20 = plane([0, 0, 40], [0, 0, -1]);
+  const pocket = await facesOf(extrude(sq, 50, above20, { upTo: low, offset: -1 }).named("p"));
+  closeTo(pocket.bbox.min[2], 20 - 1 - 0.6, 0.6);
+  assert.deepEqual([...new Set(pocket.faces.map((f) => f.name))].sort(), ["p.bottom", "p.side[0]", "p.side[1]", "p.side[2]", "p.side[3]", "p.top"]);
+  const flush = await facesOf(extrude(sq, 50, above20, { upTo: low }));
+  const deeper = await facesOf(extrude(sq, 50, above20, { upTo: low, offset: -1 }));
+  closeTo(deeper.volume - flush.volume, 100, 2);
+  const cut = await facesOf(shell.cut(extrude(sq, 50, above20, { upTo: low, offset: -1 }).named("groove")));
+  closeTo((await facesOf(shell)).volume - cut.volume, deeper.volume - flush.volume, 1e-2);
+  await assert.rejects(fail(() => extrude(sq, 10, above20, { upTo: low })), code("BAD_SURFACE", /stops short/));
+  // Past the dome's edge nothing is kept, and a wall stands where it stops.
+  const wide = await facesOf(extrude(rect(100, 100), 50, above20, { upTo: low }).named("w"));
+  closeTo(wide.bbox.max[0], 30, 1e-3);
+  assert.deepEqual([...new Set(wide.faces.map((f) => f.name))].sort(), ["w.bottom", "w.edge", "w.top"]);
+  await assert.rejects(fail(() => extrude(sq, 5, plane([0, 0, -1], [0, 0, -1]), { upTo: low })), code("BAD_SURFACE", /no part/));
   await assert.rejects(fail(() => thicken(railRevolveSurface(path([30, 0]).line([0, 10]).line([30, 20]).open(), circle(30)), 1)), code("BAD_SURFACE", /one connected/));
   assert.throws(() => railRevolveSurface(dome.close() as never, circle(30)), /must be open/);
   assert.throws(() => path([0, 0]).line([1, 0]).line([0, 1]).line([0, 0]).open(), /use close/);
