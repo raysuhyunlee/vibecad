@@ -8,7 +8,7 @@ export const MEET = 0.05;
 /** A guide within this angle of the tangent plane leaves along it, and so does a joint of a smooth curve, in degrees. */
 export const SMOOTH = 1;
 /** How far the surface may be from the exact blend of its curves, in mm. */
-export const FIT = 1e-4;
+export const FIT = 1e-3;
 /** How far it may be from tangent, in degrees. */
 const FIT_ANGLE = 0.02;
 const MAX_SPANS = 128;
@@ -406,32 +406,24 @@ export function blendSections(
   };
 
   // A cubic with a double knot where curves join, since only their direction is continuous there, and where a face's
-  // normal breaks, and as many even spans between as it takes. Sites are the Greville points, where interpolation always has one answer.
+  // normal breaks, and four spans a unit to start. Only spans that miss are halved, so a bend adds knots near it alone.
+  // Sites are the Greville points, where interpolation always has one answer.
   const tidy = (a: number[]) => [...a].sort((x, y) => x - y).filter((v, i, all) => v > 1e-6 && v < 1 - 1e-6 && (!i || v - all[i - 1]! > 1e-6));
-  const axis = (simple: number[], double: number[]) => {
+  const start = (simple: number[], double: number[]) => {
     const twice = tidy(double), once = tidy(simple).filter((v) => twice.every((d) => Math.abs(v - d) > 1e-6));
-    const stops = [0, ...[...twice, ...once].sort((a, b) => a - b), 1];
-    return (spans: number) => {
-      const knots = [0, 0, 0, 0], middles: number[] = [];
-      stops.slice(1).forEach((b, i) => {
-        const a = stops[i]!, count = Math.max(1, Math.ceil((b - a) * spans - 1e-9));
-        for (let q = 1; q <= count; q++) {
-          const t = q === count ? b : a + ((b - a) * q) / count;
-          middles.push(a + ((b - a) * (q - 0.5)) / count);
-          if (t < 1) knots.push(...(twice.includes(t) ? [t, t] : [t]));
-        }
-      });
-      knots.push(1, 1, 1, 1);
-      const count = knots.length - 4;
-      const sites = Array.from({ length: count }, (_, i) => (knots[i + 1]! + knots[i + 2]! + knots[i + 3]!) / 3);
-      return { knots, count, sites, middles, row: (t: number) => [...basis(knots, count, 3, t)] };
-    };
+    const ends = [0, ...[...twice, ...once].sort((a, b) => a - b), 1];
+    const stops = ends.slice(1).flatMap((b, i) => {
+      const a = ends[i]!, count = Math.max(1, Math.ceil((b - a) * 4 - 1e-9));
+      return Array.from({ length: count }, (_, q) => a + ((b - a) * q) / count);
+    });
+    return { stops: [...stops, 1], twice: new Set(twice) };
   };
   // Where a tangent face's normal changes its curvature at once, so does the slope it sets, so the net may too.
   const breaks = (["start", "end"] as const).flatMap((side) => support[side] ? S[side === "start" ? 0 : last]!.paramsAt(support[side]!.breaks) : []);
-  const axisU = axis(us, [...S.flatMap((c) => c.joints()), ...breaks]), axisV = axis(vs, G.flatMap((c) => c.joints()));
-  for (let nu = 4, nv = 4; ; ) {
-    const U = axisU(nu), V = axisV(nv);
+  const u0 = start(us, [...S.flatMap((c) => c.joints()), ...breaks]), v0 = start(vs, G.flatMap((c) => c.joints()));
+  let stopsU = u0.stops, stopsV = v0.stops;
+  for (;;) {
+    const U = cubicAxis(stopsU, u0.twice), V = cubicAxis(stopsV, v0.twice);
     const half = solve(U.sites.map(U.row), U.sites.map((u) => V.sites.flatMap((v) => point(u, v))));
     const byV = V.sites.map((_, j) => half.flatMap((r) => r.slice(3 * j, 3 * j + 3)));
     const full = solve(V.sites.map(V.row), byV);
@@ -439,13 +431,15 @@ export function blendSections(
     const at = (bu: number[], bv: number[]) => bu.reduce((sum, w, i) => (w ? add(sum, mix(bv, net[i]!), w) : sum), [0, 0, 0] as Vec3);
     const miss = (a: number[], b: number[]) => {
       const rowsV = b.map(V.row);
-      return Math.max(...a.map((u) => {
+      return a.map((u) => {
         const bu = U.row(u);
-        return Math.max(...b.map((v, j) => len(sub(at(bu, rowsV[j]!), point(u, v)))));
-      }));
+        return b.map((v, j) => len(sub(at(bu, rowsV[j]!), point(u, v))));
+      });
     };
-    let badU = miss(U.middles, V.sites) > FIT / 2, badV = miss(U.sites, V.middles) > FIT / 2;
-    // Tangency: on the sites only more spans along v help, and between them, along u.
+    const eu = miss(U.middles, V.sites).map((r) => Math.max(...r));
+    const byMiddleV = miss(U.sites, V.middles);
+    const ev = V.middles.map((_, j) => Math.max(...byMiddleV.map((r) => r[j]!)));
+    // Tangency: on the sites only more spans along v help, beside the supported edge, and between them, along u.
     for (const side of ["start", "end"] as const) {
       if (!support[side]) continue;
       const [edge, inner, i] = side === "start" ? [0, 1, 0] : [V.count - 1, V.count - 2, last];
@@ -454,68 +448,87 @@ export function blendSections(
         const d = bu.reduce((sum, w, q) => add(sum, sub(net[q]![inner!]!, net[q]![edge!]!), w), [0, 0, 0] as Vec3);
         return (Math.asin(Math.min(1, Math.abs(dot(d, n)) / len(d))) * 180) / Math.PI > FIT_ANGLE;
       };
-      if (U.sites.some(tilted)) badV = true;
-      else if (U.middles.some(tilted)) badU = true;
+      if (U.sites.some(tilted)) ev[side === "start" ? 0 : ev.length - 1] = Infinity;
+      else U.middles.forEach((u, q) => { if (tilted(u)) eu[q] = Infinity; });
     }
-    if (!badU && !badV) return { net, degree: [3, 3], knots: [U.knots, V.knots] };
-    if ((badU && nu >= MAX_SPANS) || (badV && nv >= MAX_SPANS)) {
+    if (Math.max(...eu, ...ev) <= FIT / 2) return { net, degree: [3, 3], knots: [U.knots, V.knots] };
+    stopsU = halve(stopsU, eu, FIT / 2);
+    stopsV = halve(stopsV, ev, FIT / 2);
+    if (stopsU.length > MAX_SPANS * 4 || stopsV.length > MAX_SPANS * 4) {
       fail(`the surface cannot follow its curves within ${FIT} mm`, "A curve or the tangent face bends too sharply. Use smoother curves, or split the surface there.");
     }
-    if (badU) nu *= 2;
-    if (badV) nv *= 2;
   }
 }
 
 /** A knot the fit must have, where the surface may bend less smoothly; twice where only its slope is continuous. */
 export type Break = { t: number; twice: boolean };
 
+/** Cubic knots over [0, 1] on the stops, a stop in twice doubled, with Greville sites and each span's middle. */
+function cubicAxis(stops: number[], twice: Set<number>) {
+  const knots = [0, 0, 0, 0];
+  for (const b of stops.slice(1, -1)) knots.push(...(twice.has(b) ? [b, b] : [b]));
+  knots.push(1, 1, 1, 1);
+  const count = knots.length - 4;
+  const sites = Array.from({ length: count }, (_, i) => (knots[i + 1]! + knots[i + 2]! + knots[i + 3]!) / 3);
+  const middles = stops.slice(1).map((b, i) => (stops[i]! + b) / 2);
+  return { knots, count, sites, middles, row: (t: number) => [...basis(knots, count, 3, t)] };
+}
+/** The stops on [0, 1]: its ends and the breaks between, and the breaks to double. */
+function stopsOf(breaks: Break[]) {
+  const inner = [...breaks].sort((a, b) => a.t - b.t).filter((b, i, all) => b.t > 1e-9 && b.t < 1 - 1e-9 && (!i || b.t - all[i - 1]!.t > 1e-9));
+  return { stops: [0, ...inner.map((b) => b.t), 1], twice: new Set(inner.filter((b) => b.twice).map((b) => b.t)) };
+}
+/** The stops with each span whose miss is over tol halved. */
+const halve = (stops: number[], miss: number[], tol: number) =>
+  stops.flatMap((a, i) => (i < stops.length - 1 && miss[i]! > tol ? [a, (a + stops[i + 1]!) / 2] : [a]));
+/** The most spans an axis takes before a fit gives up. */
+const MOST = 1000;
+
 /**
  * A bicubic net through a surface given by its points over [0, 1] in u and v, within tol. Its knots start at the breaks
- * on each axis, where the surface may bend less smoothly, and each span is halved until the net is close enough between
- * its sites. Undefined when it would take more than MAX_SPANS halvings.
+ * on each axis, where the surface may bend less smoothly, and only the spans that miss between their sites are halved,
+ * so a bend in one place adds knots there alone. Undefined past MOST spans.
  */
 export function fitGrid(point: (u: number, v: number) => Vec3, breaksU: Break[], breaksV: Break[], tol: number): SectionSurface | undefined {
-  const axis = (breaks: Break[]) => {
-    const inner = [...breaks].sort((a, b) => a.t - b.t).filter((b, i, all) => b.t > 1e-9 && b.t < 1 - 1e-9 && (!i || b.t - all[i - 1]!.t > 1e-9));
-    const stops = [0, ...inner.map((b) => b.t), 1], twice = new Set(inner.filter((b) => b.twice).map((b) => b.t));
-    return (m: number) => {
-      const knots = [0, 0, 0, 0], middles: number[] = [];
-      stops.slice(1).forEach((b, i) => {
-        const a = stops[i]!;
-        for (let q = 1; q <= m; q++) {
-          middles.push(a + ((b - a) * (q - 0.5)) / m);
-          if (q < m) knots.push(a + ((b - a) * q) / m);
-          else if (b < 1) knots.push(...(twice.has(b) ? [b, b] : [b]));
-        }
-      });
-      knots.push(1, 1, 1, 1);
-      const count = knots.length - 4;
-      const sites = Array.from({ length: count }, (_, i) => (knots[i + 1]! + knots[i + 2]! + knots[i + 3]!) / 3);
-      return { knots, count, sites, middles, row: (t: number) => [...basis(knots, count, 3, t)] };
-    };
-  };
-  const axisU = axis(breaksU), axisV = axis(breaksV);
+  const u0 = stopsOf(breaksU), v0 = stopsOf(breaksV);
+  let stopsU = u0.stops, stopsV = v0.stops;
   const mix = (w: number[], data: Vec3[]) => data.reduce((sum, p, i) => (w[i] ? add(sum, p, w[i]) : sum), [0, 0, 0] as Vec3);
-  for (let mu = 1, mv = 1; ; ) {
-    const U = axisU(mu), V = axisV(mv);
+  for (;;) {
+    const U = cubicAxis(stopsU, u0.twice), V = cubicAxis(stopsV, v0.twice);
     const half = banded(U.sites.map(U.row), U.sites.map((u) => V.sites.flatMap((v) => point(u, v))));
     const full = banded(V.sites.map(V.row), V.sites.map((_, j) => half.flatMap((r) => r.slice(3 * j, 3 * j + 3))));
     const net = U.sites.map((_, i) => full.map((r) => r.slice(3 * i, 3 * i + 3) as Vec3));
-    const miss = (a: number[], b: number[]) => {
-      const rowsV = b.map(V.row);
-      return Math.max(...a.map((u) => {
-        const bu = U.row(u), col = rowsV.map((bv) => bu.reduce((sum, w, i) => (w ? add(sum, mix(bv, net[i]!), w) : sum), [0, 0, 0] as Vec3));
-        return Math.max(...b.map((v, j) => len(sub(col[j]!, point(u, v)))));
-      }));
+    /** The farthest the net is from the surface at each u, over each v. */
+    const miss = (us: number[], vs: number[]) => {
+      const rowsV = vs.map(V.row);
+      return us.map((u) => {
+        const bu = U.row(u);
+        return vs.map((v, j) => len(sub(bu.reduce((sum, w, i) => (w ? add(sum, mix(rowsV[j]!, net[i]!), w) : sum), [0, 0, 0] as Vec3), point(u, v))));
+      });
     };
-    const eu = miss(U.middles, V.sites), ev = miss(U.sites, V.middles);
-    const badU = eu > tol / 2, badV = ev > tol / 2;
-    if (!badU && !badV) return { net, degree: [3, 3], knots: [U.knots, V.knots] };
-    if ((badU && U.count > 1000) || (badV && V.count > 1000)) return undefined;
-    // The error falls as the fourth power of the span, so the first miss tells how many more it takes.
-    const more = (e: number) => 2 ** Math.max(1, Math.ceil(Math.log2((e / (tol / 4)) ** 0.25)));
-    if (badU) mu *= more(eu);
-    if (badV) mv *= more(ev);
+    const eu = miss(U.middles, V.sites).map((r) => Math.max(...r));
+    const byV = miss(U.sites, V.middles);
+    const ev = V.middles.map((_, j) => Math.max(...byV.map((r) => r[j]!)));
+    if (Math.max(...eu, ...ev) <= tol / 2) return { net, degree: [3, 3], knots: [U.knots, V.knots] };
+    stopsU = halve(stopsU, eu, tol / 2);
+    stopsV = halve(stopsV, ev, tol / 2);
+    if (stopsU.length > MOST || stopsV.length > MOST) return undefined;
+  }
+}
+
+/**
+ * A cubic through a curve given by its points over [0, 1], within tol, with ends exactly on its own. Like fitGrid, only
+ * the spans that miss are halved, so a kink costs a few knots near it. Undefined past MOST spans.
+ */
+export function fitCurve(point: (t: number) => Vec3, tol: number): { poles: Vec3[]; knots: number[] } | undefined {
+  let stops = [0, 1];
+  for (;;) {
+    const A = cubicAxis(stops, new Set());
+    const poles = banded(A.sites.map(A.row), A.sites.map((t) => point(t))) as Vec3[];
+    const miss = A.middles.map((t) => len(sub(A.row(t).reduce((sum, w, i) => (w ? add(sum, poles[i]!, w) : sum), [0, 0, 0] as Vec3), point(t))));
+    if (Math.max(...miss) <= tol / 2) return { poles, knots: A.knots };
+    stops = halve(stops, miss, tol / 2);
+    if (stops.length > MOST) return undefined;
   }
 }
 

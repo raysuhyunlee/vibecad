@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   assembly, box, check, circle, closedSpline, cone, cylinder, edges, extrude, helix, importStep, knurl, loft, mate, minClearance, motion, multiSection, noCollision, offset, onEdge, onFace, outerTangent, part, path,
-  plane, polygon, port, railRevolve, railRevolveSurface, rect, revolute, revolve, roundedRect, sketch, slider, sphere, spine, surface, sweep, thicken, thread, world,
+  plane, polygon, port, project, railRevolve, railRevolveSurface, rect, revolute, revolve, roundedRect, sketch, slider, sphere, spine, surface, sweep, thicken, thread, world,
 } from "../src/index.ts";
 import { build as buildModel, CadError, getKernel, type KeptFeature, type PartResult, type PartStore } from "../src/eval.ts";
 import type { Vec3 } from "../src/lang.ts";
@@ -630,8 +630,8 @@ test("a rail revolve follows its rail, and on a circle matches a revolve", async
   await assert.rejects(fail(() => railRevolve(dome, circle(5, [50, 0]))), (e: CadError) => e.code === "BAD_RAIL");
 });
 
-// A thickened surface's far side is fitted within 0.0001 mm, so a volume can be off by that over the area.
-const FAR_SIDE = 0.05;
+// A thickened surface's far side is fitted within 0.001 mm, so a volume can be off by half that over the area.
+const FAR_SIDE = 1;
 
 test("a rail revolve surface thickens evenly around any rail, with named skins and walls", async () => {
   const names = (m: { faces: Array<{ name: string }> }) => [...new Set(m.faces.map((f) => f.name))].sort();
@@ -669,7 +669,7 @@ test("a rail revolve surface thickens evenly around any rail, with named skins a
   for (const t of [1, -1]) {
     const made = await facesOf(thicken(cup, t).named("c"));
     assert.deepEqual(names(made), ["c.bottom.bend", "c.bottom.lid", "c.bottom.wall", "c.start", "c.top.bend", "c.top.lid", "c.top.wall"]);
-    closeTo(made.bbox.max[2], t > 0 ? 11 : 10);
+    closeTo(made.bbox.max[2], t > 0 ? 11 : 10, 1e-3);
   }
   const ring = path([30, 0]).line([30, 10]).round(3).line([20, 10]).open();
   for (const t of [1, -1]) {
@@ -796,11 +796,24 @@ test("a rail revolve surface follows its plane or face, shows as a sheet, and sp
   const cut = await facesOf(shell.cut(extrude(sq, 50, above20, { upTo: low, offset: -1 }).named("groove")));
   closeTo((await facesOf(shell)).volume - cut.volume, deeper.volume - flush.volume, 1e-2);
   await assert.rejects(fail(() => extrude(sq, 10, above20, { upTo: low })), code("BAD_SURFACE", /stops short/));
-  // Past the dome's edge nothing is kept, and a wall stands where it stops.
-  const wide = await facesOf(extrude(rect(100, 100), 50, above20, { upTo: low }).named("w"));
-  closeTo(wide.bbox.max[0], 30, 1e-3);
-  assert.deepEqual([...new Set(wide.faces.map((f) => f.name))].sort(), ["w.bottom", "w.edge", "w.top"]);
+  // The surface must stop the whole profile: past the dome's edge nothing would stop it.
+  const misses = code("BAD_SURFACE", /does not stop the whole profile/);
+  await assert.rejects(fail(() => extrude(rect(100, 100), 50, above20, { upTo: low })), misses);
   await assert.rejects(fail(() => extrude(sq, 5, plane([0, 0, -1], [0, 0, -1]), { upTo: low })), code("BAD_SURFACE", /no part/));
+  // Where a surface falls toward its edge, its skin moved deeper ends short of it, so a profile out to the edge is not
+  // stopped there either.
+  const falls = railRevolveSurface(path([30, 0]).spline([[15, 12], [0, 15]], { start: [-1, 1], end: [-1, 0] }).open(), circle(30));
+  const ring = sketch({ rim: circle(29.9), inner: circle(26) }).profile("rim");
+  await facesOf(extrude(ring, 50, above20, { upTo: falls }));
+  await assert.rejects(fail(() => extrude(ring, 50, above20, { upTo: falls, offset: -1 })), code("BAD_SURFACE", /moved by the offset, does not stop/));
+  // So a groove pattern is cut from the sheet itself: the panels trimmed out, the rest thickened by the depth and cut away.
+  const hexAt = (cx: number, cy: number) => polygon(Array.from({ length: 6 }, (_, q) => [cx + 9 * Math.cos(q * Math.PI / 3), cy + 9 * Math.sin(q * Math.PI / 3)] as [number, number]));
+  const panels = extrude(sketch({ cell: [hexAt(0, 0), hexAt(17, 0), hexAt(-17, 0)] }).all(), 40, plane([0, 0, -5]))
+    .intersect(extrude(circle(28.5), 40, plane([0, 0, -5])));
+  const net = falls.cut(panels), body = thicken(falls, -3).named("body"), tool = thicken(net, -1).named("groove");
+  const grooved = await facesOf(body.cut(tool));
+  closeTo((await facesOf(body)).volume - grooved.volume, (await facesOf(tool)).volume, 5);
+  assert.ok(grooved.faces.some((f) => f.name.startsWith("groove.wall")) && grooved.faces.some((f) => f.name.startsWith("groove.bottom")));
   await assert.rejects(fail(() => thicken(railRevolveSurface(path([30, 0]).line([0, 10]).line([30, 20]).open(), circle(30)), 1)), code("BAD_SURFACE", /one connected/));
   assert.throws(() => railRevolveSurface(dome.close() as never, circle(30)), /must be open/);
   assert.throws(() => path([0, 0]).line([1, 0]).line([0, 1]).line([0, 0]).open(), /use close/);
@@ -1534,4 +1547,32 @@ test("a surface thicker than its tightest bend toward its far side is refused, n
   await thick(4);
   await thick(-2);
   await assert.rejects(thick(-3.5), (e: CadError) => e.code === "BAD_SHAPE" && /bends tighter than the thickness: radius 3 at/.test(e.message));
+});
+
+test("an open curve offsets to a slot, edges project into a sketch, and an extrude can cut", async () => {
+  const fail = (f: () => ReturnType<typeof box>) => build(part("P", f)());
+  const code = (c: string, text: RegExp) => (e: CadError) => e.code === c && text.test(e.message);
+  // A slot around an L: two straight runs of 10, 1 to each side, round ends and a sharp outer corner.
+  const slot = await facesOf(extrude(offset(path([0, 0]).line([10, 0]).line([10, 10]).open(), 1), 2).named("s"));
+  closeTo(slot.volume, 2 * (2 * 20 + Math.PI), 1e-3);
+  assert.deepEqual([...new Set(slot.faces.map((f) => f.name))].sort(), ["s.bottom", "s.side", "s.top"]);
+  assert.throws(() => offset(path([0, 0]).line([1, 0]).open(), -1), /must be positive/);
+
+  // A tilted cylinder's top circle seen from above is an ellipse.
+  const c = cylinder(5, 10).named("c").rotate("x", 30);
+  const shadow = await facesOf(extrude(project(onEdge(c, edges.of("c.top"))), 1).named("e"));
+  // The kernel's volume of a wall swept from a rational spline is off by a few percent, so the cap's area tells.
+  closeTo(shadow.faces.find((f) => f.name === "e.bottom")!.area, Math.PI * 25 * Math.cos(Math.PI / 6), 1e-6);
+  // Offset inward and sketched, it is a ring.
+  const rim = project(onEdge(c, edges.of("c.top")));
+  const ring = await facesOf(extrude(sketch({ rim, inner: offset(rim, -1) }).profile("rim"), 1));
+  assert.ok(ring.volume > 0 && ring.volume < shadow.volume * 0.5);
+  const b = box(20, 20, 5).named("b");
+  await assert.rejects(fail(() => extrude(project(onEdge(b, edges.of("b.top").parallel("x"))), 1)), code("BAD_PROFILE", /2 separate chains/));
+
+  // A pocket cut straight into the body, named as one feature.
+  const pocket = await facesOf(extrude(rect(4, 4), -2, onFace(b, "b.top"), { cut: b }).named("pocket"));
+  closeTo(pocket.volume, 2000 - 32, 1e-6);
+  assert.ok(pocket.faces.some((f) => f.name === "pocket.side[0]") && pocket.faces.some((f) => f.name === "b.top"));
+  await assert.rejects(fail(() => extrude(rect(4, 4), 2, plane([0, 0, 10]), { cut: b })), code("CUT_NO_EFFECT", /removed nothing/));
 });

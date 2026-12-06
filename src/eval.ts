@@ -3,11 +3,11 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { BooleanOp, JoinType, OcctKernel, SweepMode, TransitionMode, type EvolutionData, type LabelTag, type ShapeHandle } from "occt-wasm";
 import { netCoords } from "./net.ts";
-import { blendSections, FIT, fitGrid, meet, Track, type SectionSurface, type Support } from "./sections.ts";
+import { blendSections, FIT, fitCurve, fitGrid, meet, Track, type SectionSurface, type Support } from "./sections.ts";
 import { interpolatePeriodic, interpolateWithTangents, reversed, smoothPieces, type Nurbs } from "./spline.ts";
 import {
   BODY, EdgeSel, Instance, isWorld, MultiSection, NetSurface, originOf, RailRevolveSurface, sketchSrc, Solid, Spine, SurfaceOp, world,
-  EASES, type CheckDef, type Ease, type EdgeRef, type FaceRef, type Helix, type JointDef, type KnurlPattern, type MateDef, type MotionDef, type OpenProfile, type Plane, type PortDef, type PortRef, type Profile, type Query, type Src, Surface, type Vec3,
+  EASES, type CheckDef, type Ease, type EdgeRef, type FaceRef, type Helix, type JointDef, type KnurlPattern, type MateDef, type MotionDef, type OpenProfile, type Plane, type PortDef, type PortRef, type Profile, type Query, type Segment, type Src, Surface, type Vec3,
 } from "./lang.ts";
 
 const HASH_BOUND = 2147483647;
@@ -286,6 +286,8 @@ type Sheet = { shape: ShapeHandle; segOf: Map<number, number>; start: ShapeHandl
 class Evaluator {
   readonly k: OcctKernel;
   readonly memo = new Map<Solid, Evaluated>();
+  /** The tightest bend of a surface toward each side, by its shape and side, since a groove thickens the same sheet again. */
+  readonly bends = new Map<string, { radius: number; at: Vec3 } | undefined>();
   /** The features of the part being built. */
   store: FeatureStore | undefined;
   readonly keys = new Map<Solid, string>();
@@ -1075,12 +1077,13 @@ class Evaluator {
 
   /** A point inside a face, clear of its edges and holes: the middle of its largest triangle. */
   pointOn(f: ShapeHandle): Vec3 {
-    return this.triangles(f).reduce((a, b) => (Math.hypot(...b.area) > Math.hypot(...a.area) ? b : a)).middle;
+    // A coarse mesh does: its triangles' corners lie on the face, so their middles stay inside it, and it costs far less.
+    return this.triangles(f, { linearDeflection: 1, angularDeflection: 0.8 }).reduce((a, b) => (Math.hypot(...b.area) > Math.hypot(...a.area) ? b : a)).middle;
   }
 
   /** A face's or shell's triangles, each with its middle and its area along its normal. */
-  triangles(f: ShapeHandle): Array<{ middle: Vec3; area: Vec3 }> {
-    const { positions: p, indices } = this.k.meshShape(f, { linearDeflection: 0.05, angularDeflection: 0.3 });
+  triangles(f: ShapeHandle, fineness = { linearDeflection: 0.05, angularDeflection: 0.3 }): Array<{ middle: Vec3; area: Vec3 }> {
+    const { positions: p, indices } = this.k.meshShape(f, fineness);
     const at = (i: number): Vec3 => [p[3 * i]!, p[3 * i + 1]!, p[3 * i + 2]!];
     return Array.from({ length: indices.length / 3 }, (_, t) => {
       const [a, b, c] = [0, 1, 2].map((j) => at(indices[3 * t + j]!)) as [Vec3, Vec3, Vec3];
@@ -1263,7 +1266,7 @@ class Evaluator {
    * normal changes its curvature at once. Distances along the track.
    */
   knotCrossings(track: Track, faceAt: (s: number) => ShapeHandle | undefined): number[] {
-    const k = this.k, COUNT = 512, lines = new Map<number, Array<{ dir: 0 | 1; at: number; span: number; seam: boolean }>>();
+    const k = this.k, COUNT = 128, lines = new Map<number, Array<{ dir: 0 | 1; at: number; span: number; seam: boolean }>>();
     const linesOf = (f: ShapeHandle) => {
       const h = this.hash(f);
       let found = lines.get(h);
@@ -1300,7 +1303,8 @@ class Evaluator {
         const wraps = Math.abs(y - x) > line.span / 2;
         if (wraps ? !line.seam : (x - line.at) * (y - line.at) >= 0) continue;
         let lo = a, hi = b;
-        for (let q = 0; q < 50; q++) {
+        // Halving a sample's step 24 times places it well within a micron.
+        for (let q = 0; q < 24; q++) {
           const mid = (lo + hi) / 2, m = uv(f, mid)[line.dir];
           const sameAsStart = wraps ? Math.abs(m - x) < line.span / 2 : (m - line.at) * (x - line.at) > 0;
           if (sameAsStart) lo = mid;
@@ -1356,20 +1360,27 @@ class Evaluator {
 
   /** The faces of a new shape, each named after the face of the old ones that holds a point inside it. */
   renamed(shape: ShapeHandle, from: SurfaceFaces[]): Map<number, { name: string }> {
-    const k = this.k, old = from.flatMap((x) => this.faces(x.shape).map((f) => ({ f, name: x.tags.get(this.hash(f))!.name })));
+    const k = this.k, old = from.flatMap((x) => this.faces(x.shape).map((f) => ({ f, name: x.tags.get(this.hash(f))!.name, box: k.getBoundingBox(f) })));
+    // Among the faces whose box holds a point inside it, the nearest, since an exact distance to a spline face is slow.
+    const pad = 1e-3;
     return new Map(this.faces(shape).map((f) => {
-      const at = k.makeVertex(...this.pointOn(f));
-      return [this.hash(f), { name: old.reduce((a, b) => (k.distanceBetween(b.f, at) < k.distanceBetween(a.f, at) ? b : a)).name }];
+      const p = this.pointOn(f), at = k.makeVertex(...p);
+      const near = old.filter(({ box: b }) => p[0] > b.xmin - pad && p[0] < b.xmax + pad && p[1] > b.ymin - pad && p[1] < b.ymax + pad && p[2] > b.zmin - pad && p[2] < b.zmax + pad);
+      const among = near.length ? near : old;
+      return [this.hash(f), { name: among.length === 1 ? among[0]!.name : among.reduce((a, b) => (k.distanceBetween(b.f, at) < k.distanceBetween(a.f, at) ? b : a)).name }];
     }));
   }
 
   /** Names the shape's open edges that lie on one of the named faces or edges given, by that face or edge's name. */
   rimsOf(shape: ShapeHandle, on: Array<{ s: ShapeHandle; name: string }>, tol: number): Map<number, string> {
-    const k = this.k, rims = new Map<number, string>();
+    const k = this.k, rims = new Map<number, string>(), boxes = on.map((x) => k.getBoundingBox(x.s));
+    // Only the faces or edges whose box holds the points are measured, since an exact distance to a spline is slow.
+    const holds = (b: typeof boxes[number], p: Vec3) =>
+      p[0] > b.xmin - tol && p[0] < b.xmax + tol && p[1] > b.ymin - tol && p[1] < b.ymax + tol && p[2] > b.zmin - tol && p[2] < b.zmax + tol;
     for (const e of this.openEdges(shape)) {
       const { first, last } = k.curveParameters(e);
-      const at = [0.25, 0.5, 0.75].map((t) => k.makeVertex(...tuple(k.curvePointAtParam(e, first + (last - first) * t))));
-      const hit = on.find((x) => at.every((p) => k.distanceBetween(x.s, p) < tol));
+      const ps = [0.25, 0.5, 0.75].map((t) => tuple(k.curvePointAtParam(e, first + (last - first) * t))), at = ps.map((p) => k.makeVertex(...p));
+      const hit = on.find((x, i) => ps.every((p) => holds(boxes[i]!, p)) && at.every((p) => k.distanceBetween(x.s, p) < tol));
       if (hit) rims.set(this.hash(e), hit.name);
     }
     return rims;
@@ -1571,6 +1582,16 @@ class Evaluator {
       const i = points.findIndex((c) => len(sub(c, p)) < 1e-3);
       return i >= 0 ? i : points.push(p) - 1;
     };
+    // An edge's end as the index of its vertex, which the edges beside it share, though their curves can end apart by
+    // the vertex's tolerance, past 0.001 on an offset.
+    const vertexIndex = new Map<number, number>();
+    const endKey = (x: ShapeHandle, p: Vec3) => {
+      const v = k.getSubShapes(x, "vertex").reduce((a, b) => (len(sub(tuple(k.vertexPosition(b)), p)) < len(sub(tuple(k.vertexPosition(a)), p)) ? b : a));
+      const h = this.hash(v);
+      let i = vertexIndex.get(h);
+      if (i === undefined) vertexIndex.set(h, (i = points.push(tuple(k.vertexPosition(v))) - 1));
+      return i;
+    };
     const sample = (x: ShapeHandle, count: number) => {
       const { first, last } = k.curveParameters(x);
       return Array.from({ length: count + 1 }, (_, i) => tuple(k.curvePointAtParam(x, first + ((last - first) * i) / count)));
@@ -1583,6 +1604,16 @@ class Evaluator {
       const closed = k.curveIsClosed(x);
       // Its ends are shared with the edges beside it, exactly: the kernel's vertices can be apart by their tolerance.
       const snap = (p: Vec3) => points[key(p)]!;
+      if (!closed) {
+        const { first, last } = k.curveParameters(x), at = (q: number) => tuple(k.curvePointAtParam(x, first + (last - first) * q));
+        const a = points[endKey(x, at(0))]!, b = points[endKey(x, at(1))]!;
+        const c = fitCurve((q) => (q === 0 ? a : q === 1 ? b : at(q)), tol);
+        if (!c) return undefined;
+        const each = c.knots.filter((q, i) => !i || q !== c.knots[i - 1]);
+        made = k.makeBSplineEdge(c.poles.flat(), [], each, each.map((q) => c.knots.filter((y) => y === q).length), 3);
+        rebuilt.set(h, made);
+        return made;
+      }
       for (let count = 16; count <= 2048; count *= 2) {
         const pts = sample(x, count);
         pts[0] = snap(pts[0]!);
@@ -1604,7 +1635,7 @@ class Evaluator {
           if (!lit) throw new Error("an edge could not be fitted");
           const edge = k.shapeOrientation(x) === "reversed" ? k.reverseShape(lit) : lit;
           const { first, last } = k.curveParameters(lit);
-          let [a, b] = [first, last].map((q) => key(tuple(k.curvePointAtParam(lit, q))));
+          let [a, b] = [first, last].map((q) => endKey(x, tuple(k.curvePointAtParam(lit, q))));
           if (k.shapeOrientation(x) === "reversed") [a, b] = [b, a];
           return { edge, a: a!, b: b! };
         });
@@ -1631,7 +1662,18 @@ class Evaluator {
       const holes = k.getSubShapes(f, "wire").filter((w) => !k.isSame(w, outer)).map(wire);
       const made = k.makeFaceOnSurface(on, wire(outer));
       // The light edges have no curves on the new surface yet; fixing adds them.
-      return k.fixShape(holes.length ? k.addHolesInFace(made, holes) : made);
+      // A hole needs its curves on the surface before the kernel can place it.
+      return holes.length ? k.fixShape(k.addHolesInFace(k.fixShape(made), holes.map((h) => k.fixWireOnFace(h, made, FIT)))) : k.fixShape(made);
+    };
+    // A plane with another plane the thickness away and parallel to it is a skin, not a wall.
+    const planes = faces.flatMap((f) => {
+      if (k.surfaceType(f) !== "plane") return [];
+      const b = k.uvBounds(f), u = (b.uMin + b.uMax) / 2, v = (b.vMin + b.vMax) / 2;
+      return [{ f, p: tuple(k.pointOnSurface(f, u, v)), n: norm(tuple(k.surfaceNormal(f, u, v))) }];
+    });
+    const flatSkin = (f: ShapeHandle) => {
+      const a = planes.find((x) => x.f === f);
+      return !!a && planes.some((b) => b !== a && Math.abs(dot(a.n, b.n)) > 1 - 1e-9 && Math.abs(Math.abs(dot(sub(b.p, a.p), a.n)) - t) < 1e-6);
     };
     const out: ShapeHandle[] = [];
     for (const [i, f] of faces.entries()) {
@@ -1671,6 +1713,11 @@ class Evaluator {
         out.push(f);
         continue;
       }
+      if (flatSkin(f)) {
+        // The far side of a flat face, which the kernel keeps a plane: the same plane inside the light edges.
+        out.push(onSurface(f, f));
+        continue;
+      }
       const nears = es.filter((x) => !farEdges.has(this.hash(x)));
       if (!nears.length) {
         // A far face the kernel kept exact, such as a plane: the same surface inside the light edges.
@@ -1678,21 +1725,21 @@ class Evaluator {
         continue;
       }
       // Across from the far edge: the side edges each share an end with it.
-      const endKeys = (x: ShapeHandle) => [k.curveParameters(x).first, k.curveParameters(x).last].map((q) => key(tuple(k.curvePointAtParam(x, q))));
+      const endKeys = (x: ShapeHandle) => [k.curveParameters(x).first, k.curveParameters(x).last].map((q) => endKey(x, tuple(k.curvePointAtParam(x, q))));
       const farKeys = endKeys(far), near = nears.find((x) => endKeys(x).every((q) => !farKeys.includes(q)));
       if (!near) return undefined;
-      let lit = light(far);
+      const lit = light(far);
       if (!lit) return undefined;
-      const endsOf = (x: ShapeHandle) => [k.curveParameters(x).first, k.curveParameters(x).last].map((q) => tuple(k.curvePointAtParam(x, q))) as [Vec3, Vec3];
       // Paired end to end the shorter way round, which holds for an edge shorter than the thickness too. The kernel's
       // loft guesses by the nearest end alone, so the wall is ruled here: straight across, from point to point at the same share of each edge.
+      const endsOf = (x: ShapeHandle) => [k.curveParameters(x).first, k.curveParameters(x).last].map((q) => tuple(k.curvePointAtParam(x, q))) as [Vec3, Vec3];
       const [n0, n1] = endsOf(near), [f0, f1] = endsOf(lit), flip = len(sub(f1, n0)) + len(sub(f0, n1)) < len(sub(f0, n0)) + len(sub(f1, n1));
       const along = (x: ShapeHandle, q: number) => {
         const { first, last } = k.curveParameters(x);
         return tuple(k.curvePointAtParam(x, first + (last - first) * q));
       };
       const wall = fitGrid((u, v) => {
-        const a = along(near, u), b = along(lit!, flip ? 1 - u : u);
+        const a = along(near, u), b = along(lit, flip ? 1 - u : u);
         return [a[0] + (b[0] - a[0]) * v, a[1] + (b[1] - a[1]) * v, a[2] + (b[2] - a[2]) * v];
       }, [], [], tol / 4);
       if (!wall) return undefined;
@@ -1744,11 +1791,19 @@ class Evaluator {
       }));
     }
     this.sound(n, shape, "The kernel could not turn the far side into NURBS. Use a smaller thickness or a gentler surface.");
-    // Sewing can reorder the faces, so each is found by a point inside it: among the faces whose box holds the point,
-    // the nearest, since an exact distance to a spline face is slow.
+    // Sewing can reorder the faces, so each is found by its box, which a face keeps within the fit; where two boxes are
+    // that alike, by a point inside it: among the faces whose box holds the point, the nearest, since an exact distance
+    // to a spline face is slow.
     const boxes = before.map((f) => k.getBoundingBox(f)), pad = 1e-3;
+    const apart = (a: typeof boxes[number], b: typeof boxes[number]) =>
+      Math.max(...(["xmin", "ymin", "zmin", "xmax", "ymax", "zmax"] as const).map((c) => Math.abs(a[c] - b[c])));
     const tags = new Map<number, Tag>();
     for (const f of this.faces(shape)) {
+      const box = k.getBoundingBox(f), ranked = boxes.map((b, i) => ({ i, d: apart(box, b) })).sort((a, b) => a.d - b.d);
+      if (ranked[0]!.d < 10 * FIT && (ranked.length === 1 || ranked[1]!.d > 100 * FIT)) {
+        tags.set(this.hash(f), e.tags.get(this.hash(before[ranked[0]!.i]!))!);
+        continue;
+      }
       const p = this.pointOn(f), at = k.makeVertex(...p);
       const near = before.filter((_, i) => {
         const b = boxes[i]!;
@@ -1796,6 +1851,11 @@ class Evaluator {
 
   /** The tightest bend, sampled on each face, whose center is on the side the thickness goes. */
   tightest(shape: ShapeHandle, thickness: number): { radius: number; at: Vec3 } | undefined {
+    const key = `${this.hash(shape)}:${Math.sign(thickness)}`;
+    if (!this.bends.has(key)) this.bends.set(key, this.findTightest(shape, thickness));
+    return this.bends.get(key);
+  }
+  findTightest(shape: ShapeHandle, thickness: number): { radius: number; at: Vec3 } | undefined {
     const k = this.k, N = 32;
     let worst: { radius: number; at: Vec3 } | undefined;
     for (const f of this.faces(shape)) {
@@ -1806,7 +1866,6 @@ class Evaluator {
       for (let i = 0; i <= N; i++) {
         for (let j = 0; j <= N; j++) {
           const u = uMin + ((uMax - uMin) * i) / N, v = vMin + ((vMax - vMin) * j) / N;
-          if (k.classifyPointOnFace(f, u, v) === "out") continue;
           let c: ReturnType<typeof k.surfaceCurvature>;
           try {
             c = k.surfaceCurvature(f, u, v);
@@ -1814,11 +1873,11 @@ class Evaluator {
             continue; // undefined at a pole, where a face closes to a point
           }
           // occt-wasm fills its fields one place off: gaussian and mean hold the two principal curvatures.
-          for (const bend of [c.gaussian, c.mean]) {
-            const toward = bend * side * Math.sign(thickness);
-            if (!(toward > 0) || (worst && 1 / toward >= worst.radius)) continue;
-            worst = { radius: 1 / toward, at: tuple(k.pointOnSurface(f, u, v)) };
-          }
+          const toward = Math.max(...[c.gaussian, c.mean].map((bend) => bend * side * Math.sign(thickness)));
+          if (!(toward > 0) || (worst && 1 / toward >= worst.radius)) continue;
+          // Only a point that would be the tightest is checked to lie on the trimmed face, which costs the most.
+          if (k.classifyPointOnFace(f, u, v) === "out") continue;
+          worst = { radius: 1 / toward, at: tuple(k.pointOnSurface(f, u, v)) };
         }
       }
     }
@@ -1851,8 +1910,8 @@ class Evaluator {
 
   /**
    * An extrude stopped at a surface, moved offset along its normal: what is kept is the prism where it lies before the
-   * surface, each face of it swept back against the extrude direction dir, so where the surface does not reach, nothing is.
-   * Faces on the prism keep its names; faces on the surface take the far cap's, and walls where it stops are edge.
+   * surface, each face of it swept back against the extrude direction dir. The surface must stop the whole profile: a
+   * wall left where it does not reach is an error. Faces on the prism keep its names, and faces on the surface take the far cap's.
    */
   upTo(n: Solid, prism: Evaluated, s: Surface, offset: number, [, far]: [string, string], dir: Vec3): Evaluated {
     const k = this.k;
@@ -1878,7 +1937,7 @@ class Evaluator {
       before = k.sewAndSolidify(all.filter((f, i) => count.get(this.hash(f)) === 1 && all.findIndex((g) => this.hash(g) === this.hash(f)) === i), 1e-6);
     }
     const ev = k.booleanOp(BooleanOp.Common, [prism.shape], [before], { inputFaceHashes: this.hashes([prism]), hashUpperBound: HASH_BOUND });
-    const fail = (msg: string) => new CadError("BAD_SURFACE", msg, n.src, "Make height reach past the surface wherever the surface lies over the profile.");
+    const fail = (msg: string, hint = "Make height reach past the surface wherever the surface lies over the profile.") => new CadError("BAD_SURFACE", msg, n.src, hint);
     if (!this.faces(ev.result).length) throw fail("no part of the extrude lies before the upTo surface");
     const r = this.track(n, ev.result, ev, [prism]);
     const tags = new Map<number, Tag>();
@@ -1886,8 +1945,11 @@ class Evaluator {
       if (t.name === `${n.name}.${far}`) throw fail("the extrude stops short of the upTo surface");
       if (t.node !== n || t.name !== n.name) { tags.set(h, t); continue; }
       const f = this.faces(ev.result).find((x) => this.hash(x) === h)!, p = k.projectPointOnFace(f, vec(this.pointOn(f)));
-      const at = k.makeVertex(p.x, p.y, p.z);
-      tags.set(h, { name: `${n.name}.${faces.some((g) => k.distanceBetween(g, at) < 1e-6) ? far : "edge"}`, node: n });
+      if (!faces.some((g) => k.distanceBetween(g, k.makeVertex(p.x, p.y, p.z)) < 1e-6)) {
+        throw fail(`the upTo surface${offset ? ", moved by the offset," : ""} does not stop the whole profile; it misses near [${[p.x, p.y, p.z].map(round).join(", ")}]`,
+          "Keep the profile within the surface seen along the extrude, or extend the surface. A groove pattern on a sheet is better cut from the sheet itself: trim it with surface.cut and thicken what is left.");
+      }
+      tags.set(h, { name: `${n.name}.${far}`, node: n });
     }
     return { shape: ev.result, tags };
   }
@@ -1996,6 +2058,41 @@ class Evaluator {
     return solids[0];
   }
 
+  /** Cuts, fuses or intersects the first input with the rest, tracking faces through the kernel's history. */
+  boolean(n: Solid, op: "cut" | "union" | "intersect", inputs: Evaluated[]): Evaluated {
+    const k = this.k, first = inputs[0]!;
+    const kind = { cut: BooleanOp.Cut, union: BooleanOp.Fuse, intersect: BooleanOp.Common }[op];
+    // A fitted surface misses the edge it leaves by up to FIT, which a union must see as touching.
+    const fitted = op === "union" && inputs.some((i) => [...i.tags.values()].some((t) => t.node.args.surface instanceof MultiSection));
+    const ev = k.booleanOp(kind, [first.shape], inputs.slice(1).map((i) => i.shape), {
+      ...(fitted && { fuzzyValue: 10 * FIT }),
+      inputFaceHashes: this.hashes(inputs),
+      hashUpperBound: HASH_BOUND,
+    });
+    if (this.faces(ev.result).length === 0) {
+      throw new CadError("EMPTY_RESULT", `${op} produced no geometry`, n.src, hintFor(n));
+    }
+    const r = this.track(n, ev.result, ev, inputs);
+    // The kernel can fail a cut silently, splitting faces but removing nothing; a cut that removes something leaves
+    // a face on a tool. Computing volumes would tell too, but takes seconds on a solid of many spline faces.
+    const kept = new Set(first.tags.values());
+    if (op === "cut" && [...r.tags.values()].every((t) => kept.has(t))) {
+      throw new CadError(
+        "CUT_NO_EFFECT", "cut removed nothing", n.src,
+        "Check that the tools overlap the body. A swept helix crossing a coaxial cylinder fails in the kernel; use thread() instead.",
+      );
+    }
+    // It can also lose an input of a union whose faces nearly meet.
+    if (op === "union") {
+      const most = Math.max(...inputs.map((i) => k.getVolume(i.shape)));
+      if (k.getVolume(ev.result) < (1 - 1e-6) * most) {
+        throw new CadError("BAD_SHAPE", `union "${n.name}" came out smaller than one of its inputs`, n.src,
+          "The kernel lost a body, which happens where bodies only touch along an edge. Make them overlap, or share a whole face.");
+      }
+    }
+    return r;
+  }
+
   apply(n: Solid, inputs: Evaluated[]): Evaluated {
     const k = this.k, a = n.args as any;
     const first = inputs[0]!;
@@ -2019,7 +2116,8 @@ class Evaluator {
         const on = this.sketchPlane(n, a.on);
         const prism = this.onPlane(n, this.swept(n, a.profile, caps, (f) =>
           k.extrudeWithHistory(f, 0, 0, a.height, [], HASH_BOUND)), on);
-        return a.surface ? this.upTo(n, prism, a.surface, a.offset, caps, scale(norm(on?.z ?? [0, 0, 1]), Math.sign(a.height))) : prism;
+        const made = a.surface ? this.upTo(n, prism, a.surface, a.offset, caps, scale(norm(on?.z ?? [0, 0, 1]), Math.sign(a.height))) : prism;
+        return a.cut ? this.boolean(n, "cut", [first, made]) : made;
       }
       case "revolve":
         return this.onPlane(n, this.swept(n, a.profile, ["start", "end"], (f) =>
@@ -2052,38 +2150,8 @@ class Evaluator {
       }
       case "cut":
       case "union":
-      case "intersect": {
-        const op = { cut: BooleanOp.Cut, union: BooleanOp.Fuse, intersect: BooleanOp.Common }[n.op];
-        // A fitted surface misses the edge it leaves by up to FIT, which a union must see as touching.
-        const fitted = n.op === "union" && inputs.some((i) => [...i.tags.values()].some((t) => t.node.args.surface instanceof MultiSection));
-        const ev = k.booleanOp(op, [first.shape], inputs.slice(1).map((i) => i.shape), {
-          ...(fitted && { fuzzyValue: 10 * FIT }),
-          inputFaceHashes: this.hashes(inputs),
-          hashUpperBound: HASH_BOUND,
-        });
-        if (this.faces(ev.result).length === 0) {
-          throw new CadError("EMPTY_RESULT", `${n.op} produced no geometry`, n.src, hintFor(n));
-        }
-        const r = this.track(n, ev.result, ev, inputs);
-        // The kernel can fail a cut silently, splitting faces but removing nothing; a cut that removes something leaves
-        // a face on a tool. Computing volumes would tell too, but takes seconds on a solid of many spline faces.
-        const kept = new Set(first.tags.values());
-        if (n.op === "cut" && [...r.tags.values()].every((t) => kept.has(t))) {
-          throw new CadError(
-            "CUT_NO_EFFECT", "cut removed nothing", n.src,
-            "Check that the tools overlap the body. A swept helix crossing a coaxial cylinder fails in the kernel; use thread() instead.",
-          );
-        }
-        // It can also lose an input of a union whose faces nearly meet.
-        if (n.op === "union") {
-          const most = Math.max(...inputs.map((i) => k.getVolume(i.shape)));
-          if (k.getVolume(ev.result) < (1 - 1e-6) * most) {
-            throw new CadError("BAD_SHAPE", `union "${n.name}" came out smaller than one of its inputs`, n.src,
-              "The kernel lost a body, which happens where bodies only touch along an edge. Make them overlap, or share a whole face.");
-          }
-        }
-        return r;
-      }
+      case "intersect":
+        return this.boolean(n, n.op, inputs);
       case "fillet":
       case "chamfer": {
         const solid = this.singleSolid(n, first);
@@ -2421,11 +2489,13 @@ class Evaluator {
     return shapes.length === 0 ? undefined : { shapes, concave, ends: [endAt(0), endAt(STATIONS)] };
   }
 
-  /** One edge per profile segment, in order. */
-  segmentEdges(p: Profile) {
+  /** One edge per profile segment, in order, or a wire for a segment the kernel makes, such as a projection. */
+  segmentEdges(p: Profile): ShapeHandle[] {
     const k = this.k;
     const on = (q: readonly number[]) => vec([q[0]!, q[1]!, 0]);
     return p.segments.map((s) => {
+      if (s.t === "project") return this.projected(s.ref, s.on);
+      if (s.t === "band") return this.band(s.curve, s.start, s.distance);
       if (s.t === "line") return k.makeLineEdge(on(s.a), on(s.b));
       if (s.t === "circle") return k.makeCircleEdge(on(s.c), vec([0, 0, 1]), s.r);
       if (s.t === "spline") {
@@ -2440,6 +2510,55 @@ class Evaluator {
       }
       return k.makeCircleArc(on(s.c), vec([0, 0, 1]), s.r, s.a0, s.a1);
     });
+  }
+
+  /** A closed chain of edges flattened along the plane's z, as a wire in its sketch. Exact: projection moves the poles. */
+  projected(ref: EdgeRef, on: Plane | FaceRef | undefined): ShapeHandle {
+    const k = this.k, where: Where = { op: "project", src: sketchSrc(ref) ?? { file: "<unknown>", line: 0, col: 0 } };
+    const bad = (msg: string, hint: string) => new CadError("BAD_PROFILE", msg, where.src, hint);
+    const found = this.chains(where, ref);
+    if (found.length !== 1) throw bad(`the selected edges make ${found.length} separate chains`, "Select edges that run end to end around once.");
+    const plane = this.sketchPlane(where, on) ?? { at: [0, 0, 0], z: [0, 0, 1] };
+    const m = invert(frame(plane.at, plane.z, plane.x));
+    const flat = (q: Vec3) => [...apply(m, q).slice(0, 2), 0] as Vec3;
+    const edges = found[0]!.edges.flatMap((e) => {
+      const c = this.nurbsOf(e);
+      const poles = c.poles.map(flat);
+      // A curve's ends can miss its vertices by the edge's tolerance, which a fuzzy union widens, and a fitted curve's by
+      // the fit; a wire joins only within 1e-7, so the ends are put back on the edge's own vertices, which neighbors share.
+      if (!c.periodic) {
+        const ends = k.getSubShapes(e, "vertex").map((v) => flat(tuple(k.vertexPosition(v))));
+        const snap = (i: number) => {
+          poles[i] = ends.reduce((x, y) => (Math.hypot(...sub(y, poles[i]!)) < Math.hypot(...sub(x, poles[i]!)) ? y : x));
+        };
+        if (ends.length) [0, poles.length - 1].forEach(snap);
+      }
+      // An edge along z projects to a point.
+      if (poles.every((q) => Math.hypot(q[0] - poles[0]![0], q[1] - poles[0]![1]) < 1e-7)) return [];
+      return [k.makeBSplineEdge(poles.flat(), c.weights, c.knots, c.mults, c.degree, c.periodic)];
+    });
+    let face: ShapeHandle | undefined;
+    try {
+      face = k.makeFace(k.makeWire(edges));
+    } catch {
+      face = undefined;
+    }
+    if (!face || !k.isValid(face)) {
+      throw bad("the projected edges do not make one closed outline", "Select a chain that closes, and that does not cross itself seen along the plane's z.");
+    }
+    return k.outerWire(face);
+  }
+
+  /** The outline around an open curve, distance away on every side, with round ends. */
+  band(curve: Segment[], start: [number, number], distance: number): ShapeHandle {
+    const k = this.k, src = sketchSrc(curve) ?? { file: "<unknown>", line: 0, col: 0 };
+    const edges = this.segmentEdges({ segments: curve });
+    const wires = k.getSubShapes(k.offsetWire2D(k.makeWire(edges), distance, JoinType.Intersection), "wire");
+    if (wires.length !== 1) {
+      throw new CadError("BAD_OFFSET", `offset of the open curve from [${start}] by ${distance} leaves ${wires.length} outlines, not 1`, src,
+        "A distance wider than a bend's radius can fold the outline; use a smaller distance.");
+    }
+    return wires[0]!;
   }
 
   /** The profile's face, or the faces picked from a sketch, as one face or a compound of them. */
@@ -2487,7 +2606,7 @@ class Evaluator {
 
   loopFace(n: Where, p: Profile, edges: ShapeHandle[]) {
     const k = this.k;
-    let wire = k.makeWire(edges);
+    let wire = k.makeWire(edges.flatMap((e) => k.getSubShapes(e, "edge")));
     for (const distance of p.offsets ?? []) {
       const wires = k.getSubShapes(k.offsetWire2D(wire, distance, JoinType.Intersection), "wire");
       if (wires.length !== 1 || wires[0] === undefined) {

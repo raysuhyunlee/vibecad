@@ -69,6 +69,10 @@ export type Segment = (
   /** Passes through every point, with these unit tangents at its ends. */
   | { t: "spline"; through: Pt[]; start: Pt; end: Pt }
   | { t: "closedSpline"; through: Pt[] }
+  /** A solid's closed chain of edges, projected along the plane's z onto it. */
+  | { t: "project"; ref: EdgeRef; on?: Plane | FaceRef }
+  /** The outline around an open curve, distance away on every side, with round ends. */
+  | { t: "band"; start: Pt; curve: Segment[]; distance: number }
 ) & { name?: string };
 /** A closed 2D outline in its sketch plane's x and y, or the profiles picked from a sketch. */
 export interface Profile {
@@ -108,12 +112,35 @@ export function closedSpline(points: Pt[]): Profile {
 /**
  * The outline moved outward by distance, or inward when it is negative, whichever way it was drawn.
  * Corners stay sharp, and each wall keeps the name of the segment it came from.
+ * An open curve, from path().open(), becomes the outline around it, distance away on both sides, with round ends; its wall is "side".
  */
-export function offset(profile: Profile, distance: number): Profile {
+export function offset(profile: Profile | OpenProfile, distance: number): Profile {
   if (!Number.isFinite(distance) || distance === 0) throw new Error(`offset: distance must be a non-zero number, got ${distance}`);
+  if ("curve" in profile) {
+    if (!(distance > 0)) throw new Error(`offset: an open curve's distance must be positive, got ${distance}`);
+    drawn(profile.curve);
+    return drawn({ segments: [{ t: "band", start: profile.start, curve: profile.curve, distance }] });
+  }
   if (profile.region) throw new Error("offset: offset a sketch's loops before sketching them");
   return drawn({ ...profile, offsets: [...(profile.offsets ?? []), distance] });
 }
+
+/**
+ * The selected edges of a solid or surface, which must make one closed chain, projected along the plane's z onto it, as
+ * an outline in that plane's sketch: use the plane of the feature that takes it. Its wall is "side".
+ */
+export function project(curve: EdgeRef, on?: Plane | FaceRef): Profile {
+  if (curve.tangent !== undefined) throw new Error("project: a curve takes no tangent face here");
+  drawn(curve);
+  return drawn({ segments: [{ t: "project", ref: curve, ...(on && { on }) }] });
+}
+/** The solids a profile takes edges or a plane from. */
+function profileInputs(p: Profile): Solid[] {
+  return p.segments.flatMap((s) => s.t !== "project" ? [] : [
+    ...(s.ref.solid instanceof Solid ? [s.ref.solid] : s.ref.solid.inputs), ...refInputs(s.on),
+  ]);
+}
+const inputsOf = (...groups: Solid[][]) => [...new Set(groups.flat())];
 
 /**
  * Closed outlines that split the plane into profiles: each region they bound. A profile's id is the names of the loops
@@ -659,19 +686,23 @@ const refInputs = (on: Plane | FaceRef | undefined) => (on && "face" in on ? [on
 /**
  * Faces: top, bottom, and per profile segment its name or side[i]. Extrudes along the plane's +z, by default world Z from z=0.
  * With upTo, it stops at the surface, moved offset along its normal: height must reach past it, and the far cap, on the surface, keeps its name.
+ * With cut, the result is that solid with the extrude removed, as cut would give, in one feature.
  */
-export function extrude(profile: Profile, height: number, on?: Plane | FaceRef, opts: { upTo?: Surface; offset?: number } = {}): Solid {
-  const { upTo, offset = 0 } = opts;
+export function extrude(profile: Profile, height: number, on?: Plane | FaceRef, opts: { upTo?: Surface; offset?: number; cut?: Solid } = {}): Solid {
+  const { upTo, offset = 0, cut } = opts;
+  if (cut !== undefined && !(cut instanceof Solid)) throw new Error("extrude: cut must be a solid");
+  const base = cut ? [cut] : [];
   if (!upTo) {
     if (opts.offset !== undefined) throw new Error("extrude: offset needs upTo");
-    return new Solid("extrude", { profile, height, on }, refInputs(on));
+    return new Solid("extrude", { profile, height, on, ...(cut && { cut: true }) }, inputsOf(base, refInputs(on), profileInputs(profile)));
   }
   if (!Number.isFinite(offset)) throw new Error(`extrude: offset must be a number, got ${offset}`);
-  return new Solid("extrude", { profile, height, on, surface: upTo, offset }, [...new Set([...refInputs(on), ...upTo.inputs])]);
+  return new Solid("extrude", { profile, height, on, surface: upTo, offset, ...(cut && { cut: true }) },
+    inputsOf(base, refInputs(on), upTo.inputs, profileInputs(profile)));
 }
 /** Faces: start, end when not a full turn, and per profile segment its name or side[i]. The axis is in the sketch's own axes. */
 export function revolve(profile: Profile, axis: Axis = "y", degrees = 360, on?: Plane | FaceRef): Solid {
-  return new Solid("revolve", { profile, axis: toVec(axis), degrees, on }, refInputs(on));
+  return new Solid("revolve", { profile, axis: toVec(axis), degrees, on }, inputsOf(refInputs(on), profileInputs(profile)));
 }
 
 /**

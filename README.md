@@ -76,5 +76,6 @@ test/      tests
 | Document | Ownership |
 | --- | --- |
 | `spec/overview.md` | Tech spec: principles, stack, language, feedback loop, sessions |
+| `spec/surface-modeling.md` | Proposal, on hold: every operation on faces, solids judged when the faces close |
 | `docs/tutorial.md` | Modeling tutorial for agents: project layout, instances and factories |
 | `docs/guide-ko.md` | Install and usage guide for Korean users |
