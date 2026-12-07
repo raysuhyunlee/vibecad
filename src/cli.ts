@@ -60,6 +60,8 @@ Commands that build also take --pose joint=value,other/joint=value.
                                  Write a multi-view PNG. --labels numbers each face
                                  in all six views and iso, and prints what each number is
   export [entry] [--part p] --out file.step|file.stl
+  profile [entry] [--steps] [--top n]
+                                 Build from scratch, untimed, and print where the time went
   diff <git-ref> [entry]         Compare the model with another revision
   dev --socket path              Serve the desktop app on a local socket; the app runs this.
                                  Settings: ~/.vibecad/config.json
@@ -375,6 +377,7 @@ async function main() {
       message: { type: "string" },
       pose: { type: "string" },
       labels: { type: "boolean" },
+      top: { type: "string" },
       socket: { type: "string" },
       help: { type: "boolean", short: "h" },
     },
@@ -407,6 +410,15 @@ async function main() {
   if (cmd === "show") return show(o.part, o.face, o.message);
 
   const pose = parsePose(o.pose);
+  if (cmd === "profile") {
+    const { Profiler } = await import("./profile.ts");
+    const { root } = await load(entry);
+    const profile = new Profiler();
+    const t = performance.now();
+    await build(root, { stepMeshes: !!o.steps, pose, profile });
+    print({ ok: true, ...profile.report(performance.now() - t, Number(o.top) || 20) });
+    return;
+  }
   watchdog(Number(process.env.VIBECAD_BUILD_TIMEOUT) || 30);
   const { out, root, file } = await buildEntry(entry, { stepMeshes: !!o.steps, pose, sweeps: cmd === "test" });
   const k = await getKernel();

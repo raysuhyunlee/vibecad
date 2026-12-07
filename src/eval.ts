@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { BooleanOp, JoinType, OcctKernel, SweepMode, TransitionMode, type EvolutionData, type LabelTag, type ShapeHandle } from "occt-wasm";
 import { netCoords } from "./net.ts";
+import type { Profiler } from "./profile.ts";
 import { blendSections, FIT, fitCurve, fitGrid, meet, Track, type SectionSurface, type Support } from "./sections.ts";
 import { interpolatePeriodic, interpolateWithTangents, reversed, smoothPieces, type Nurbs } from "./spline.ts";
 import {
@@ -290,6 +291,8 @@ class Evaluator {
   readonly bends = new Map<string, { radius: number; at: Vec3 } | undefined>();
   /** The features of the part being built. */
   store: FeatureStore | undefined;
+  /** Times each feature when set. */
+  prof: Profiler | undefined;
   readonly keys = new Map<Solid, string>();
   readonly sectionNets = new Map<Surface, SectionSurface>();
   readonly sheets = new Map<Surface, Sheet>();
@@ -318,7 +321,7 @@ class Evaluator {
     const inputs = n.inputs.map((i) => this.eval(i));
     let r: Evaluated;
     try {
-      r = this.apply(n, inputs);
+      r = this.prof ? this.prof.run({ kind: "feature", op: n.op, name: n.name, src: n.src }, () => this.apply(n, inputs)) : this.apply(n, inputs);
     } catch (e) {
       if (e instanceof CadError) throw e;
       const msg = e instanceof Error ? e.message : String(e);
@@ -3301,10 +3304,18 @@ function hashOf(parts: PartResult[], meshes: MeshData[]) {
 
 export async function build(
   root: Instance,
-  opts: { stepMeshes?: boolean; pose?: Record<string, number>; sweeps?: boolean; store?: PartStore } = {},
+  opts: { stepMeshes?: boolean; pose?: Record<string, number>; sweeps?: boolean; store?: PartStore; profile?: Profiler } = {},
 ): Promise<BuildOutput> {
-  const k = await getKernel();
+  const prof = opts.profile;
+  const raw = await getKernel();
+  const k = prof ? prof.kernel(raw) : raw;
   const ev = new Evaluator(k);
+  ev.prof = prof;
+  if (!prof) return buildWith(k, ev, root, opts);
+  return prof.run({ kind: "assembly", name: root.typeName }, () => buildWith(k, ev, root, opts));
+}
+
+function buildWith(k: OcctKernel, ev: Evaluator, root: Instance, opts: NonNullable<Parameters<typeof build>[1]>): BuildOutput {
   const top = tree(root, "");
   const leaves: Node[] = [];
   collectLeaves(top, leaves);
@@ -3363,7 +3374,10 @@ export async function build(
     collectChecks(node, defs);
     return defs
       .filter(({ c }) => opts.sweeps || !c.sweep)
-      .map(({ c, scope }) => runCheck(c, query(scope, at, shapeOf), (j) => jointPathIn(scope, j)));
+      .map(({ c, scope }) => {
+        const run = () => runCheck(c, query(scope, at, shapeOf), (j) => jointPathIn(scope, j));
+        return ev.prof ? ev.prof.run({ kind: "check", name: c.name, src: c.src }, run) : run();
+      });
   };
 
   // Each instance is built once, however often it is placed, and only when the store has no fresh build of it.
@@ -3375,7 +3389,7 @@ export async function build(
     let b = opts.store?.get(origin, withSteps);
     if (!b) {
       ev.store = opts.store?.features?.(origin);
-      b = evalPart(ev, origin, withSteps);
+      b = ev.prof ? ev.prof.run({ kind: "part", name: origin.typeName }, () => evalPart(ev, origin, withSteps)) : evalPart(ev, origin, withSteps);
       if (opts.store) {
         const solo = tree(origin, "");
         const checks = origin.checks.length ? checksOf(solo, () => b!.shape, new Map()) : [];

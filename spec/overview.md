@@ -163,10 +163,11 @@
 
 ## cli
 
-- `build test query render export diff dev show`, see `vibecad --help`
+- `build test query render export profile diff dev show`, see `vibecad --help`
 - `--pose joint=value,...` sets joint values for any command that builds, except `diff` and `dev`
 - `build` writes the file's kept build; a posed build is not the source's instance, so it goes to `.vibecad/out`
-- a command that builds stops after 30 seconds with `BUILD_TIMEOUT`, or `VIBECAD_BUILD_TIMEOUT` seconds; a watcher process keeps the time, since the kernel blocks the build's own
+- a command that builds, except `profile`, stops after 30 seconds with `BUILD_TIMEOUT`, or `VIBECAD_BUILD_TIMEOUT` seconds; a watcher process keeps the time, since the kernel blocks the build's own
+- `profile` builds from scratch, ignoring kept builds, and prints where the time went, slowest first: each feature's own time, without the features inside it, with its op, name, source and top kernel calls; the time per op; each design check; each part's meshing and measuring and the assembly's placing; and the time per kernel call; `--top n` sets how many of each, 20 by default
 
 ## builds
 
