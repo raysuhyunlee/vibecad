@@ -34,6 +34,7 @@
 
 - primitives: `box cylinder cone sphere knurl thread extrude revolve railRevolve sweep loft thicken`
 - placement: `box` is centered on XY with its base at z=0, not centered on z; `cylinder` and `cone` stand on z=0 about +z; `sphere` is centered on the origin
+- every primitive takes `on`, a `plane` or `onFace`, as its last argument, and is built on it as on XY: `cylinder(r, h, plane([x, y, z]))`, `knurl(r, h, opts, on)`; face names do not change
 - cost: each boolean is a full kernel operation, so hundreds of cuts one by one can take minutes or run out of memory; combine tool bodies into one first, or build a pattern another way
 - `knurl(radius, height, { pitch, depth, pattern, angle })` is a knurled cylinder placed like `cylinder`, with `radius` over the crests and faces `side top bottom`; `pattern` is `diamond` (grooves at +-`angle` from the axis, default 30), `pyramid` (grooves along and around the axis) or `straight`
 - a knurl is built from flat faces between crests and groove crossings, with no booleans, so it takes well under a second; the tooth count around and the row count up are rounded to whole numbers, so the pitch and a diamond's angle shift slightly to fit, and a pyramid's ends lie on a ring groove
@@ -49,6 +50,7 @@
 - STEP files are tracked in git, because `diff` builds revisions from git; saving one in the project rebuilds
 - a STEP file is also an entry: every command and the app open it directly as one part named after the file, with no ports and no TypeScript source
 - profiles: `polygon rect circle roundedRect path closedSpline offset project sketch`
+- `circle(r, c)`, `rect(w, h, c)` and `roundedRect(w, h, r, c)` are centered on `c`, by default the origin
 - `path(start)` builds a closed outline: `line(to) arc(center, to, ccw) forward(length) tangentArc(to) spline(through, { start, end }) tangentSpline(through, end) round(r) named(name) close()`; `open()` in place of `close()` ends it as an open curve, only for making surfaces
 - a spline passes through its points as one curve; an end with no given tangent takes the direction of a parabola through the nearest three points, and a spline to one point needs both tangents
 - a spline is a cubic with chord-length knots, as OCCT builds it, but vibe-cad scales each end tangent from the points at that end; OCCT scales the end tangent from the first points, which bulges the end
@@ -413,3 +415,4 @@
 - 2026-12-06: fits are within 0.001 mm and refine only the spans that miss, so surfaces carry a fraction of the spans and booleans on them run several times faster
 - 2026-12-06: `extrude` with `upTo` fails where the surface does not stop the whole profile, instead of keeping nothing there; groove patterns are cut from the sheet itself
 - 2026-12-06: thicken's light far side works where faces have holes or a flat skin, and naming faces after a cut measures only faces whose box holds them, so the turtle shell builds in about 20 s, not 38 s
+- 2026-12-07: primitives take a plane or face to stand on, and `rect` and `roundedRect` a center, so placing one needs no translate

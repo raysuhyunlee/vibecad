@@ -200,13 +200,16 @@ export function polygon(points: Pt[]): Profile {
 export function circle(r: number, c: Pt = [0, 0]): Profile {
   return drawn({ segments: [{ t: "circle", c, r }] });
 }
-export function rect(w: number, h: number): Profile {
-  return polygon([[-w / 2, -h / 2], [w / 2, -h / 2], [w / 2, h / 2], [-w / 2, h / 2]]);
+/** Centered on c, by default the origin. */
+export function rect(w: number, h: number, c: Pt = [0, 0]): Profile {
+  const [u, v] = c;
+  return polygon([[u - w / 2, v - h / 2], [u + w / 2, v - h / 2], [u + w / 2, v + h / 2], [u - w / 2, v + h / 2]]);
 }
-export function roundedRect(w: number, h: number, r: number): Profile {
+/** Centered on c, by default the origin. */
+export function roundedRect(w: number, h: number, r: number, c: Pt = [0, 0]): Profile {
   const x = w / 2, y = h / 2, q = Math.PI / 2;
-  return drawn({
-    segments: [
+  const m = (p: Pt): Pt => [p[0] + c[0], p[1] + c[1]];
+  const segs: Array<{ t: "line"; a: Pt; b: Pt } | { t: "arc"; c: Pt; r: number; a0: number; a1: number }> = [
       { t: "line", a: [-x + r, -y], b: [x - r, -y] },
       { t: "arc", c: [x - r, -y + r], r, a0: -q, a1: 0 },
       { t: "line", a: [x, -y + r], b: [x, y - r] },
@@ -215,8 +218,8 @@ export function roundedRect(w: number, h: number, r: number): Profile {
       { t: "arc", c: [-x + r, y - r], r, a0: q, a1: 2 * q },
       { t: "line", a: [-x, y - r], b: [-x, -y + r] },
       { t: "arc", c: [-x + r, -y + r], r, a0: 2 * q, a1: 3 * q },
-    ],
-  });
+  ];
+  return drawn({ segments: segs.map((g) => (g.t === "line" ? { ...g, a: m(g.a), b: m(g.b) } : { ...g, c: m(g.c) })) });
 }
 
 // A path segment while building. An arc keeps its direction as a signed sweep.
@@ -615,19 +618,25 @@ function toVec(a: Axis | Vec3): Vec3 {
   return a;
 }
 
+/*
+ * Every primitive takes `on`, a plane or face it is built on as it would be on XY: its origin is the plane's origin,
+ * and its +z the plane's +z. Face names do not change.
+ */
+const primitive = (op: OpName, args: Record<string, unknown>, on: Plane | FaceRef | undefined) =>
+  new Solid(op, on ? { ...args, on } : args, refInputs(on));
 /** Faces: top, bottom, left, right, front, back. Centered on XY, base at z=0. */
-export function box(width: number, depth: number, height: number): Solid {
-  return new Solid("box", { width, depth, height }, []);
+export function box(width: number, depth: number, height: number, on?: Plane | FaceRef): Solid {
+  return primitive("box", { width, depth, height }, on);
 }
 /** Faces: side, top, bottom. Axis on Z, base at z=0. */
-export function cylinder(radius: number, height: number): Solid {
-  return new Solid("cylinder", { radius, height }, []);
+export function cylinder(radius: number, height: number, on?: Plane | FaceRef): Solid {
+  return primitive("cylinder", { radius, height }, on);
 }
-export function cone(r1: number, r2: number, height: number): Solid {
-  return new Solid("cone", { r1, r2, height }, []);
+export function cone(r1: number, r2: number, height: number, on?: Plane | FaceRef): Solid {
+  return primitive("cone", { r1, r2, height }, on);
 }
-export function sphere(radius: number): Solid {
-  return new Solid("sphere", { radius }, []);
+export function sphere(radius: number, on?: Plane | FaceRef): Solid {
+  return primitive("sphere", { radius }, on);
 }
 export type KnurlPattern = "diamond" | "pyramid" | "straight";
 /**
@@ -639,15 +648,16 @@ export function knurl(
   radius: number,
   height: number,
   opts: { pitch: number; depth: number; pattern?: KnurlPattern; angle?: number },
+  on?: Plane | FaceRef,
 ): Solid {
-  return new Solid("knurl", { radius, height, pitch: opts.pitch, depth: opts.depth, pattern: opts.pattern ?? "diamond", angle: opts.angle ?? 30 }, []);
+  return primitive("knurl", { radius, height, pitch: opts.pitch, depth: opts.depth, pattern: opts.pattern ?? "diamond", angle: opts.angle ?? 30 }, on);
 }
 /**
  * A threaded rod with 60 degree flanks: radius over the crests, axis on Z, base at z=0, flat ends. Faces: side, top, bottom.
  * depth is crest to root, 5/8 of the sharp-V height by default. Cut it from a part to tap a hole: radius is then the hole's major radius.
  */
-export function thread(radius: number, height: number, opts: { pitch: number; depth?: number; left?: boolean }): Solid {
-  return new Solid("thread", { radius, height, pitch: opts.pitch, depth: opts.depth ?? 0.5413 * opts.pitch, left: opts.left ?? false }, []);
+export function thread(radius: number, height: number, opts: { pitch: number; depth?: number; left?: boolean }, on?: Plane | FaceRef): Solid {
+  return primitive("thread", { radius, height, pitch: opts.pitch, depth: opts.depth ?? 0.5413 * opts.pitch, left: opts.left ?? false }, on);
 }
 /** A sketch plane. The sketch's x lies along x, its y along z cross x, and sweeps go along +z. */
 export interface Plane {

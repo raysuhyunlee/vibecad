@@ -350,6 +350,20 @@ test("a sketch points out of its face on any side, and a negative height cuts in
   closeTo(pocket.volume, 40 * 20 * 5 - 200);
 });
 
+test("primitives stand on a plane or face, keeping their face names; rects take a center", async () => {
+  const box1 = await facesOf(box(10, 10, 4, plane([5, 0, 0], "x")).named("b"));
+  centerIs(box1.faces.find((f) => f.id === "b.top")!, [9, 0, 0]);
+  const base = box(40, 20, 5).named("base");
+  const peg = await facesOf(base.union(cylinder(2, 6, onFace(base, "base.top", { at: [10, 0] })).named("peg")));
+  centerIs(peg.faces.find((f) => f.id === "peg.top")!, [10, 0, 11]);
+  const ball = await facesOf(sphere(1, plane([3, 4, 5])).named("s"));
+  centerIs(ball.faces.find((f) => f.id.startsWith("s"))!, [3, 4, 5]);
+  const r = await facesOf(extrude(rect(4, 2, [10, 5]), 1).named("r"));
+  centerIs(r.faces.find((f) => f.id === "r.top")!, [10, 5, 1]);
+  const rr = await facesOf(extrude(roundedRect(4, 2, 0.5, [-10, 5]), 1).named("rr"));
+  centerIs(rr.faces.find((f) => f.id === "rr.top")!, [-10, 5, 1]);
+});
+
 test("a hole in a face does not move a sketch on it", async () => {
   const holed = box(40, 20, 5).named("base").cut(cylinder(2, 10).named("bore").translate(10, 0, -1));
   const p = await facesOf(extrude(circle(1), 3, onFace(holed, "base.top")).named("p"));

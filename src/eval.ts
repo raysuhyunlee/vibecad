@@ -2037,7 +2037,7 @@ class Evaluator {
     return best;
   }
 
-  /** Moves a swept solid from the XY sketch onto its plane. */
+  /** Moves a swept solid or a primitive from XY onto its plane. */
   onPlane(n: Solid, e: Evaluated, on: Plane | undefined): Evaluated {
     if (!on) return e;
     const placed = this.k.transformWithHistory(e.shape, frame(on.at, on.z, on.x), [...e.tags.keys()], HASH_BOUND);
@@ -2100,20 +2100,21 @@ class Evaluator {
     const k = this.k, a = n.args as any;
     const first = inputs[0]!;
     switch (n.op) {
+      // Named as built on XY, then moved onto their plane.
       case "box":
-        return this.primitive(
+        return this.onPlane(n, this.primitive(
           n, k.translate(k.makeBox(a.width, a.depth, a.height), -a.width / 2, -a.depth / 2, 0),
-        );
+        ), this.sketchPlane(n, a.on));
       case "cylinder":
-        return this.primitive(n, k.makeCylinder(a.radius, a.height));
+        return this.onPlane(n, this.primitive(n, k.makeCylinder(a.radius, a.height)), this.sketchPlane(n, a.on));
       case "cone":
-        return this.primitive(n, k.makeCone(a.r1, a.r2, a.height));
+        return this.onPlane(n, this.primitive(n, k.makeCone(a.r1, a.r2, a.height)), this.sketchPlane(n, a.on));
       case "sphere":
-        return this.primitive(n, k.makeSphere(a.radius));
+        return this.onPlane(n, this.primitive(n, k.makeSphere(a.radius)), this.sketchPlane(n, a.on));
       case "knurl":
-        return this.primitive(n, this.knurl(n, a));
+        return this.onPlane(n, this.primitive(n, this.knurl(n, a)), this.sketchPlane(n, a.on));
       case "thread":
-        return this.primitive(n, this.thread(n, a));
+        return this.onPlane(n, this.primitive(n, this.thread(n, a)), this.sketchPlane(n, a.on));
       case "extrude": {
         const caps: [string, string] = [a.height > 0 ? "bottom" : "top", a.height > 0 ? "top" : "bottom"];
         const on = this.sketchPlane(n, a.on);
