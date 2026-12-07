@@ -57,7 +57,7 @@
 - `round` cannot touch a spline; put a line or arc between them
 - `closedSpline(points)` is a smooth closed outline with no seam, and one wall, `side`
 - it is a periodic cubic with chord-length knots, smooth to curvature at every point, so its shape does not depend on which point comes first; OCCT's periodic interpolation is not used, since it doubles the knot at the first point
-- `offset(profile, distance)` moves an outline outward, or inward when negative, whichever way it was drawn; corners stay sharp, and offsets chain
+- `offset(profile, distance)` moves an outline outward, or inward when negative, whichever way it was drawn; corners stay sharp, and offsets chain; where the kernel cannot keep them sharp, as at a joint a fraction of a degree off tangent, the corners are rounded instead
 - an offset wall keeps the name of its nearest segment; the kernel can split an offset spline, so its wall gets `~2` and so on
 - an offset that leaves anything but one outline is `BAD_OFFSET`
 - `offset(curve, distance)` of an open curve, from `path().open()`, is the outline around it, `distance` away on both sides, with round ends, like a slot an end mill cuts; its wall is `side`, and `distance` is positive
@@ -107,6 +107,9 @@
 - thickening makes walls square to the surface, so to join a thickened surface to the solid it leaves, the solid's wall there must be square to its face too, or run under the new wall; a wedge between them leaves the bodies touching only along an edge; a union with faces from a `multiSection` treats gaps up to 0.01 mm as touching
 - `surface.cut(...solids)` trims a surface, removing what lies inside the solids; `surface.union(...surfaces)` sews surfaces that meet edge to edge, within 0.01 mm, into one sheet whose normal agrees with the first's; both make a surface, and one that removes nothing or all of it, or does not join into one sheet, is `BAD_SURFACE`
 - a surface's faces are named: a net's or multiSection's face takes the surface's name, `eave`, a rail revolve's faces add their section segment's, `skin.shoulder`, as its thickened skins do, and a cut or union keeps the names of the faces it came from
+- `surface.trim({ key: spine, ... }, { keep })` splits a surface by curves drawn on it and keeps the pieces nearest the `keep` points; each curve is pulled onto the surface along its normal, passing through every point it is drawn through, so a point on the surface stays put; between a spline's points the cut blends smoothly rather than following the spline exactly, so a few points make a light edge that later features handle faster; an open curve must run past the surface's edges; the new edges are named `<trim name>.<key>`, as in `edges.between("skin.shoulder", "trimmed.openFront")`; a trim that cuts nothing off is `BAD_SURFACE`
+- `surface.trim(other, { keep: [a, b, ...] })` splits both surfaces where they cross, in one pass so the pieces share the new edges, and keeps the pieces that hold the keep points, joined across edges the split did not make, sewn into one sheet whose normal agrees with the first's; it needs a kept piece of each; where they cross must run to the edges of both, or a surface is not split there and both of its sides stay; surfaces that do not cross, or kept pieces that do not join, are `BAD_SURFACE`; the faces keep their surfaces' names, so the seam is `edges.between("skin.shoulder", "eave")`
+- `surface.fillet(r, edges)` rounds edges between two faces of a sheet: a ball of radius r rolled along each chain, on the side where the faces meet at less than a flat angle, touches each face along a line; each face is cut back to its line, along its normal as trim cuts, and a strip blended tangent to both, as a `multiSection` with `tangent` at both ends, fills the gap; the strip is a face named after the fillet; it is a tangent blend, not an exact circular arc, within a few percent of r; the lines are carried on past an open chain's ends until they leave their faces, so the chain should run to the sheet's edges; a ball that does not fit, faces that meet nearly flat, or a cut that leaves no sheet are `BAD_SURFACE`
 - `onEdge` takes a surface too; a trimmed surface's new edges lie beside the tool face that cut them, so `edges.between("skin.shoulder", "open.edge")` selects them, and `tangent` names the surface's faces
 - thickened, a cut or union has `top.<face>` and `bottom.<face>` for each of its faces and `wall.<face>` for the wall rising from each face's open edges; it must be smooth across its seams like any surface, so a joined surface should leave the other tangent, as a multiSection with `tangent` does
 - the kernel cannot thicken some trims, such as a sphere trimmed by a cone through its center, which is `BAD_SHAPE`
@@ -168,7 +171,7 @@
 - `build test query render export profile diff dev show`, see `vibecad --help`
 - `--pose joint=value,...` sets joint values for any command that builds, except `diff` and `dev`
 - `build` writes the file's kept build; a posed build is not the source's instance, so it goes to `.vibecad/out`
-- a command that builds, except `profile`, stops after 30 seconds with `BUILD_TIMEOUT`, or `VIBECAD_BUILD_TIMEOUT` seconds; a watcher process keeps the time, since the kernel blocks the build's own
+- a command that builds, except `profile`, stops after 60 seconds with `BUILD_TIMEOUT`, or `VIBECAD_BUILD_TIMEOUT` seconds; a watcher process keeps the time, since the kernel blocks the build's own
 - `profile` builds from scratch, ignoring kept builds, and prints where the time went, slowest first: each feature's own time, without the features inside it, with its op, name, source and top kernel calls; the time per op; each design check; each part's meshing and measuring and the assembly's placing; and the time per kernel call; `--top n` sets how many of each, 20 by default
 
 ## builds
@@ -425,3 +428,5 @@
 - 2026-12-06: `extrude` with `upTo` fails where the surface does not stop the whole profile, instead of keeping nothing there; groove patterns are cut from the sheet itself
 - 2026-12-06: thicken's light far side works where faces have holes or a flat skin, and naming faces after a cut measures only faces whose box holds them, so the turtle shell builds in about 20 s, not 38 s
 - 2026-12-07: primitives take a plane or face to stand on, and `rect` and `roundedRect` a center, so placing one needs no translate
+- 2026-12-07: add `surface.trim`, which splits a surface by curves pulled onto it along its normal
+- 2026-12-07: `surface.trim` takes a surface, trimming both where they cross, and add `surface.fillet`, which rounds a sheet's seams with a strip tangent to both faces

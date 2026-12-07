@@ -814,31 +814,68 @@ export abstract class Surface {
     if (!tools.flat().length) throw new Error("cut: needs at least one tool solid");
     return new SurfaceOp("cut", this, tools.flat(), callerSrc());
   }
+  /**
+   * The surface split by curves drawn on it, keeping the pieces that hold the keep points. Each curve is pulled onto
+   * the surface along its normal; an open one runs past the surface's edges. The new edges are named `<name>.<key>`.
+   * Given a surface instead, both are split where they cross, and the pieces that hold the keep points, at least one
+   * of each, are sewn into one sheet whose normal agrees with this one's.
+   */
+  trim(by: Record<string, Spine> | Surface, opts: { keep: Vec3 | Vec3[] }): SurfaceOp {
+    const keep = (typeof opts.keep[0] === "number" ? [opts.keep] : opts.keep) as Vec3[];
+    if (!keep.length || keep.some((p) => p.length !== 3 || !p.every(Number.isFinite))) throw new Error("trim: keep needs one or more points of three finite numbers");
+    if (by instanceof Surface) {
+      if (keep.length < 2) throw new Error("trim: with a surface, keep needs a point on each");
+      return new SurfaceOp("trim", this, [by], callerSrc(), undefined, { curves: {}, keep });
+    }
+    const keys = Object.keys(by);
+    if (!keys.length) throw new Error("trim: needs at least one curve");
+    for (const key of keys) if (!(by[key] instanceof Spine) || !by[key]!.segments.length) throw new Error(`trim: curve ${key} needs a spine with segments`);
+    return new SurfaceOp("trim", this, [], callerSrc(), undefined, { curves: by, keep });
+  }
+  /**
+   * The selected edges between faces rounded: each face is cut back to where a ball of radius r, rolled along the edge
+   * on the side where they meet at less than a flat angle, touches it, and a strip that leaves both tangent fills the
+   * gap. The strip is a face named after the fillet.
+   */
+  fillet(r: number, edges: EdgeSel): SurfaceOp {
+    if (!(Number.isFinite(r) && r > 0)) throw new Error(`fillet: radius must be a positive number, got ${r}`);
+    return new SurfaceOp("fillet", this, [], callerSrc(), undefined, undefined, { edges, r });
+  }
   /** Surfaces that meet edge to edge, sewn into one sheet whose normal agrees with this one's. */
   union(...others: Array<Surface | Surface[]>): SurfaceOp {
     if (!others.flat().length) throw new Error("union: needs at least one other surface");
     return new SurfaceOp("union", this, others.flat(), callerSrc());
   }
 }
-/** A surface trimmed by solids or sewn to other surfaces. Resolved when the model builds. */
+/** A surface trimmed by solids, curves or another surface, filleted, or sewn to other surfaces. Resolved when the model builds. */
 export class SurfaceOp extends Surface {
-  readonly op: "cut" | "union";
+  readonly op: "cut" | "trim" | "union" | "fillet";
   readonly base: Surface;
   readonly with: Array<Solid | Surface>;
-  constructor(op: "cut" | "union", base: Surface, others: Array<Solid | Surface>, src: Src, name?: string) {
+  /** A trim's curves, by the name of the edges they make, none when it trims by a surface, and the points whose pieces it keeps. */
+  readonly trimBy?: { curves: Record<string, Spine>; keep: Vec3[] };
+  /** A fillet's edges and radius. */
+  readonly filletBy?: { edges: EdgeSel; r: number };
+  constructor(op: SurfaceOp["op"], base: Surface, others: Array<Solid | Surface>, src: Src, name?: string, trimBy?: SurfaceOp["trimBy"], filletBy?: SurfaceOp["filletBy"]) {
     super(src, name);
     this.op = op;
     this.base = base;
     this.with = others;
+    if (trimBy) this.trimBy = trimBy;
+    if (filletBy) this.filletBy = filletBy;
   }
   named(name: string): SurfaceOp {
-    return new SurfaceOp(this.op, this.base, this.with, this.src, name);
+    return new SurfaceOp(this.op, this.base, this.with, this.src, name, this.trimBy, this.filletBy);
   }
   override get inputs(): Solid[] {
     return [...new Set([this.base, ...this.with].flatMap((x) => (x instanceof Solid ? [x] : x.inputs)))];
   }
   toJSON() {
-    return { op: this.op, base: this.base, name: this.base.name, with: this.with.map((x) => (x instanceof Solid ? x : { surface: x, name: x.name })) };
+    return {
+      op: this.op, base: this.base, name: this.base.name, with: this.with.map((x) => (x instanceof Solid ? x : { surface: x, name: x.name })),
+      ...(this.trimBy && { trimBy: this.trimBy }),
+      ...(this.filletBy && { filletBy: this.filletBy }),
+    };
   }
 }
 /** A NURBS surface given by its control net. Rows run along u, columns along v. */

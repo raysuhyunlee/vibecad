@@ -834,6 +834,56 @@ test("a rail revolve surface follows its plane or face, shows as a sheet, and sp
   assert.throws(() => path([0, 0]).line([1, 0]).round(0.1).open(), /end of an open path/);
 });
 
+test("trim splits a surface by curves pulled onto it along its normal, and keeps the pieces at its points", async () => {
+  const fail = async (f: () => unknown) => build(part("P", f as never)());
+  const code = (c: string, text: RegExp) => (e: CadError) => e.code === c && text.test(e.message);
+  const meshX = async (solid: ReturnType<typeof box>) => {
+    const x = (await build(part("P", () => solid)())).meshes[0]!.positions.filter((_, i) => i % 3 === 0);
+    return [Math.min(...x), Math.max(...x)] as const;
+  };
+  const dome = railRevolveSurface(path([30, 0]).spline([[15, 12], [0, 15]], { start: [-1, 1], end: [-1, 0] }).open(), circle(30)).named("s");
+  const hole = spine([-7, 0, 20]).spline([[-12, 5, 20], [-17, 0, 20], [-12, -5, 20], [-7, 0, 20]]);
+  const t = dome.trim({ hole, edge: spine([20, -40, 12]).line([20, 40, 12]) }, { keep: [0, 0, 15] }).named("t");
+  const whole = (await facesOf(thicken(dome, -1))).volume, kept = await facesOf(thicken(t, -1).named("k"));
+  assert.ok(kept.volume < whole - 50 && kept.volume > whole / 2, `${kept.volume} of ${whole}`);
+  // The line is pulled onto the dome along its normal, which leans out, so it lands short of x = 20.
+  const [, edgeX] = await meshX(thicken(t, -1));
+  assert.ok(edgeX > 17 && edgeX < 20, `${edgeX}`);
+  // The new edges are named by the trim and the curve's key, so a surface can grow from them.
+  const lip = multiSection([onEdge(t, edges.between("s", "t.edge"), { tangent: "s" }), spine([25, -25, 0]).line([25, 25, 0])]);
+  await facesOf(thicken(t.union(lip), -1));
+  // Keeping the flap instead keeps only it.
+  const line = { edge: spine([20, -40, 12]).line([20, 40, 12]) };
+  const [flapX] = await meshX(thicken(dome.trim(line, { keep: [28, 0, 1] }), -1));
+  assert.ok(flapX > 10, `${flapX}`);
+  // Both sides together are the whole, since their walls run along the same normals.
+  const sides = await Promise.all([[28, 0, 1], [0, 0, 15]].map(async (p) => (await facesOf(thicken(dome.trim(line, { keep: p as Vec3 }), -1))).volume));
+  closeTo(sides[0]! + sides[1]!, whole, whole * 1e-4);
+  await assert.rejects(fail(() => thicken(dome.trim({ short: spine([20, -5, 12]).line([20, 5, 12]) }, { keep: [0, 0, 15] }), -1)), code("BAD_SURFACE", /whole surface/));
+});
+
+test("trim by a surface keeps a piece of each, and fillet rounds the seam so the sheet can thicken", async () => {
+  const fail = async (f: () => unknown) => build(part("P", f as never)());
+  const code = (c: string, text: RegExp) => (e: CadError) => e.code === c && text.test(e.message);
+  const dome = railRevolveSurface(path([30, 0]).spline([[15, 12], [0, 15]], { start: [-1, 1], end: [-1, 0] }).open(), circle(30)).named("s");
+  // A sheet rising outward from the dome's rim height, so where they cross runs from edge to edge of both.
+  const eave = surface([0, 1, 2, 3].map((i) => [0, 1, 2, 3].map((j): Vec3 => [-30 + 20 * i, 17 + 8 * j, 6 * j]))).named("e");
+  const joined = dome.trim(eave, { keep: [[0, 0, 15], [0, 35, 14]] }).named("j");
+  // The seam is a crease, which thicken refuses; rounded, the sheet thickens, and the strip is named after the fillet.
+  await assert.rejects(fail(() => thicken(joined, -1)), code("BAD_SURFACE", /not smooth/));
+  const rounded = await facesOf(thicken(joined.fillet(3, edges.between("s", "e")).named("f"), -1).named("t"));
+  for (const name of ["t.top.s", "t.top.e", "t.top.f"]) assert.ok(rounded.faces.some((f) => f.name === name), name);
+  // The dome keeps its top and loses what lies under the eave; the eave keeps what lies outside the dome.
+  const whole = (await facesOf(thicken(dome, -1))).volume;
+  assert.ok(rounded.volume > whole / 2, `${rounded.volume} of ${whole}`);
+  await assert.rejects(fail(() => thicken(dome.trim(eave, { keep: [[0, 0, 15], [0, 0, 14]] }), -1)), code("BAD_SURFACE", /only one surface/));
+  const far = surface([[[-5, 50, 0], [5, 50, 0]], [[-5, 60, 0], [5, 60, 0]]]);
+  await assert.rejects(fail(() => thicken(dome.trim(far, { keep: [[0, 0, 15], [0, 55, 0]] }), -1)), code("BAD_SURFACE", /do not cross/));
+  await assert.rejects(fail(() => thicken(joined.fillet(40, edges.between("s", "e")), -1)), (e: CadError) => e.code === "BAD_SURFACE");
+  assert.throws(() => joined.fillet(0, edges.between("s", "e")), /positive/);
+  assert.throws(() => dome.trim(eave, { keep: [0, 0, 15] }), /a point on each/);
+});
+
 test("each feature lists the sketches and surface it is made from, placed in the part", async () => {
   const sketches = async (f: () => ReturnType<typeof box>) => {
     const out = await build(part("P", f)());

@@ -419,7 +419,7 @@ async function main() {
     print({ ok: true, ...profile.report(performance.now() - t, Number(o.top) || 20) });
     return;
   }
-  watchdog(Number(process.env.VIBECAD_BUILD_TIMEOUT) || 30);
+  watchdog(Number(process.env.VIBECAD_BUILD_TIMEOUT) || 60);
   const { out, root, file } = await buildEntry(entry, { stepMeshes: !!o.steps, pose, sweeps: cmd === "test" });
   const k = await getKernel();
 

@@ -471,8 +471,45 @@ function cubicAxis(stops: number[], twice: Set<number>) {
   const count = knots.length - 4;
   const sites = Array.from({ length: count }, (_, i) => (knots[i + 1]! + knots[i + 2]! + knots[i + 3]!) / 3);
   const middles = stops.slice(1).map((b, i) => (stops[i]! + b) / 2);
-  return { knots, count, sites, middles, row: (t: number) => [...basis(knots, count, 3, t)] };
+  return { knots, count, sites, middles, row: (t: number) => [...basis(knots, count, 3, t)], at: (t: number) => cubicAt(knots, count, t) };
 }
+/** A cubic B-spline's basis at t, as its four values that can be nonzero and the index of the first. */
+type Row = { first: number; w: [number, number, number, number] };
+function cubicAt(U: number[], count: number, t: number): Row {
+  // The span holding t, found by halving; t = 1 falls in the last one.
+  let lo = 3, hi = count - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (t >= U[mid]!) lo = mid;
+    else hi = mid - 1;
+  }
+  const span = lo, N = [1, 0, 0, 0], left = [0, 0, 0, 0], right = [0, 0, 0, 0];
+  for (let j = 1; j <= 3; j++) {
+    left[j] = t - U[span + 1 - j]!;
+    right[j] = U[span + j]! - t;
+    let saved = 0;
+    for (let r = 0; r < j; r++) {
+      const tmp = N[r]! / (right[r + 1]! + left[j - r]!);
+      N[r] = saved + right[r + 1]! * tmp;
+      saved = left[j - r]! * tmp;
+    }
+    N[j] = saved;
+  }
+  return { first: span - 3, w: N as Row["w"] };
+}
+/** The points of poles mixed by a row. */
+const mixRow = (row: Row, poles: Vec3[]): Vec3 => {
+  let x = 0, y = 0, z = 0;
+  for (let q = 0; q < 4; q++) {
+    const w = row.w[q]!, p = poles[row.first + q];
+    if (w && p) {
+      x += w * p[0];
+      y += w * p[1];
+      z += w * p[2];
+    }
+  }
+  return [x, y, z];
+};
 /** The stops on [0, 1]: its ends and the breaks between, and the breaks to double. */
 function stopsOf(breaks: Break[]) {
   const inner = [...breaks].sort((a, b) => a.t - b.t).filter((b, i, all) => b.t > 1e-9 && b.t < 1 - 1e-9 && (!i || b.t - all[i - 1]!.t > 1e-9));
@@ -492,18 +529,20 @@ const MOST = 1000;
 export function fitGrid(point: (u: number, v: number) => Vec3, breaksU: Break[], breaksV: Break[], tol: number): SectionSurface | undefined {
   const u0 = stopsOf(breaksU), v0 = stopsOf(breaksV);
   let stopsU = u0.stops, stopsV = v0.stops;
-  const mix = (w: number[], data: Vec3[]) => data.reduce((sum, p, i) => (w[i] ? add(sum, p, w[i]) : sum), [0, 0, 0] as Vec3);
   for (;;) {
     const U = cubicAxis(stopsU, u0.twice), V = cubicAxis(stopsV, v0.twice);
-    const half = banded(U.sites.map(U.row), U.sites.map((u) => V.sites.flatMap((v) => point(u, v))));
-    const full = banded(V.sites.map(V.row), V.sites.map((_, j) => half.flatMap((r) => r.slice(3 * j, 3 * j + 3))));
+    const half = banded(U.sites.map(U.at), U.sites.map((u) => V.sites.flatMap((v) => point(u, v))));
+    const full = banded(V.sites.map(V.at), V.sites.map((_, j) => half.flatMap((r) => r.slice(3 * j, 3 * j + 3))));
     const net = U.sites.map((_, i) => full.map((r) => r.slice(3 * i, 3 * i + 3) as Vec3));
     /** The farthest the net is from the surface at each u, over each v. */
     const miss = (us: number[], vs: number[]) => {
-      const rowsV = vs.map(V.row);
+      const rowsV = vs.map(V.at);
       return us.map((u) => {
-        const bu = U.row(u);
-        return vs.map((v, j) => len(sub(bu.reduce((sum, w, i) => (w ? add(sum, mix(rowsV[j]!, net[i]!), w) : sum), [0, 0, 0] as Vec3), point(u, v))));
+        const bu = U.at(u), along = [0, 1, 2, 3].map((q) => net[bu.first + q]);
+        return vs.map((v, j) => {
+          const at = along.map((col) => (col ? mixRow(rowsV[j]!, col) : ([0, 0, 0] as Vec3)));
+          return len(sub(mixRow({ first: 0, w: bu.w }, at), point(u, v)));
+        });
       });
     };
     const eu = miss(U.middles, V.sites).map((r) => Math.max(...r));
@@ -524,8 +563,8 @@ export function fitCurve(point: (t: number) => Vec3, tol: number): { poles: Vec3
   let stops = [0, 1];
   for (;;) {
     const A = cubicAxis(stops, new Set());
-    const poles = banded(A.sites.map(A.row), A.sites.map((t) => point(t))) as Vec3[];
-    const miss = A.middles.map((t) => len(sub(A.row(t).reduce((sum, w, i) => (w ? add(sum, poles[i]!, w) : sum), [0, 0, 0] as Vec3), point(t))));
+    const poles = banded(A.sites.map(A.at), A.sites.map((t) => point(t))) as Vec3[];
+    const miss = A.middles.map((t) => len(sub(mixRow(A.at(t), poles), point(t))));
     if (Math.max(...miss) <= tol / 2) return { poles, knots: A.knots };
     stops = halve(stops, miss, tol / 2);
     if (stops.length > MOST) return undefined;
@@ -534,22 +573,25 @@ export function fitCurve(point: (t: number) => Vec3, tol: number): { poles: Vec3
 
 /**
  * Solves a cubic B-spline's collocation at its Greville sites: each row has its few nonzero entries together, and the
- * matrix is totally positive, so elimination needs no pivoting and stays within the band.
+ * matrix is totally positive, so elimination needs no pivoting and stays within the band. Rows keep only their band.
  */
-function banded(A: number[][], B: number[][]): number[][] {
-  const n = A.length, M = A.map((r) => [...r]), R = B.map((r) => [...r]), sides = B[0]!.length;
-  const last = M.map((r) => r.findLastIndex((x) => x !== 0));
+function banded(A: Row[], B: number[][]): number[][] {
+  const n = A.length, sides = B[0]!.length, R = B.map((r) => [...r]);
+  const lo = A.map((r) => r.first), vals = A.map((r) => [...r.w]);
+  const at = (r: number, j: number) => (j >= lo[r]! && j < lo[r]! + vals[r]!.length ? vals[r]![j - lo[r]!]! : 0);
+  const hi = (r: number) => lo[r]! + vals[r]!.length - 1;
   for (let c = 0; c < n; c++) {
-    for (let r = c + 1; r < n && M[r]![c] !== 0 && r <= c + 4; r++) {
-      const f = M[r]![c]! / M[c]![c]!;
-      for (let j = c; j <= last[c]!; j++) M[r]![j]! -= f * M[c]![j]!;
-      last[r] = Math.max(last[r]!, last[c]!);
-      for (let j = 0; j < sides; j++) R[r]![j]! -= f * R[c]![j]!;
+    const pivot = at(c, c);
+    for (let r = c + 1; r < n && at(r, c) !== 0 && r <= c + 4; r++) {
+      const f = at(r, c) / pivot, end = hi(c);
+      while (hi(r) < end) vals[r]!.push(0);
+      for (let j = c; j <= end; j++) vals[r]![j - lo[r]!]! -= f * at(c, j);
+      for (let d = 0; d < sides; d++) R[r]![d]! -= f * R[c]![d]!;
     }
   }
   for (let c = n - 1; c >= 0; c--) {
-    for (let j = c + 1; j <= last[c]!; j++) for (let d = 0; d < sides; d++) R[c]![d]! -= M[c]![j]! * R[j]![d]!;
-    for (let d = 0; d < sides; d++) R[c]![d]! /= M[c]![c]!;
+    for (let j = c + 1; j <= hi(c); j++) for (let d = 0; d < sides; d++) R[c]![d]! -= at(c, j) * R[j]![d]!;
+    for (let d = 0; d < sides; d++) R[c]![d]! /= at(c, c);
   }
   return R;
 }

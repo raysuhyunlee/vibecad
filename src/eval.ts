@@ -51,7 +51,7 @@ export interface SketchInfo {
 export interface SurfaceInfo {
   name: string;
   /** The function that made it. */
-  op: "surface" | "multiSection" | "railRevolveSurface" | "cut" | "union";
+  op: "surface" | "multiSection" | "railRevolveSurface" | "cut" | "trim" | "union" | "fillet";
   sketches?: SketchInfo[];
   src: Src;
   /** Absent, with degree and editable, for a surface of several faces; it has a mesh in its part's `sheets`. */
@@ -902,6 +902,7 @@ class Evaluator {
       // The section stands on +x, with its y up the axis.
       return [sketch("section", a.section ?? a.profile, ([x, y]) => place([x, 0, y])), sketch("rail", a.rail, place)];
     }
+    if (of instanceof SurfaceOp && of.trimBy) return Object.entries(of.trimBy.curves).map(([key, c]) => spine(`curve ${key}`, c));
     if (!(of instanceof Solid)) return [];
     switch (of.op) {
       case "extrude":
@@ -1171,18 +1172,31 @@ class Evaluator {
 
   /** The chains that selected edges make, each with its edges in order. */
   chains(where: Where, ref: EdgeRef) {
-    const k = this.k, e = this.refShape(ref);
-    const left = this.selectEdges(where, e.shape, e, ref.edges).map((edge) => {
-      const { first, last } = k.curveParameters(edge);
-      return { e: edge, a: tuple(k.curvePointAtParam(edge, first)), b: tuple(k.curvePointAtParam(edge, last)) };
+    const e = this.refShape(ref);
+    return this.chainsOf(where, this.selectEdges(where, e.shape, e, ref.edges));
+  }
+
+  /** The chains that edges make, each with its edges in order; ends within gap meet. */
+  chainsOf(where: Where, edges: ShapeHandle[], gap = 1e-5) {
+    const k = this.k;
+    // An end is its point and the vertex there: edges that share a vertex meet, though a fitted edge's curve can end
+    // apart from the next one's by the vertex's tolerance.
+    type End = Vec3 & { v?: number };
+    const left = edges.map((edge) => {
+      const { first, last } = k.curveParameters(edge), vs = k.getSubShapes(edge, "vertex");
+      const end = (t: number): End => {
+        const p = tuple(k.curvePointAtParam(edge, t)), d = (x: ShapeHandle) => Math.hypot(...sub(tuple(k.vertexPosition(x)), p));
+        return vs.length ? Object.assign(p, { v: this.hash(vs.reduce((x, y) => (d(y) < d(x) ? y : x))) }) : p;
+      };
+      return { e: edge, a: end(first), b: end(last) };
     });
-    const near = (p: Vec3, q: Vec3) => Math.hypot(...sub(p, q)) < 1e-5;
+    const near = (p: End, q: End) => (p.v !== undefined && p.v === q.v) || Math.hypot(...sub(p, q)) < gap;
     const ends = left.flatMap((x) => [x.a, x.b]);
     const fork = ends.find((p) => ends.filter((q) => near(p, q)).length > 2);
     if (fork) {
       throw new CadError("BAD_SURFACE", `the selected edges fork at [${fork.map(round)}]`, where.src, "Select edges that run end to end, such as with edges.between().");
     }
-    const out: Array<{ track: Track; edges: ShapeHandle[] }> = [];
+    const out: Array<{ track: Track; edges: ShapeHandle[]; chain: Array<{ e: ShapeHandle; back: boolean }>; closed: boolean }> = [];
     while (left.length) {
       const seed = left.shift()!;
       const chain = [{ ...seed, back: false }];
@@ -1202,7 +1216,7 @@ class Evaluator {
           head = back ? x.b : x.a;
         }
       }
-      out.push({ track: this.track3d(chain, near(head, tail)), edges: chain.map((c) => c.e) });
+      out.push({ track: this.track3d(chain, near(head, tail)), edges: chain.map((c) => c.e), chain, closed: near(head, tail) });
     }
     return out;
   }
@@ -1229,38 +1243,8 @@ class Evaluator {
       const ref = s.sections[i]!, { track, edges } = sections[i]!;
       if (ref instanceof Spine || ref.tangent === undefined) return undefined;
       const e = this.refShape(ref);
-      const faces = this.selectFaces(where, e.shape, e, [ref.tangent]);
-      const beside = edges.map((edge) => faces.filter((f) => k.getSubShapes(f, "edge").some((x) => k.isSame(x, edge))));
-      const faceAt = (at: number) => {
-        const f = beside[track.edgeAt(at)]!;
-        return f.length === 1 ? f[0]!
-          : fail(`section ${i + 1} has ${f.length || "no"} ${ref.tangent} faces along it`, "tangent must name one face beside each edge of the section.");
-      };
-      const normals = new Map<number, Vec3>();
-      const normal = (at: number) => {
-        let n = normals.get(at);
-        if (!n) normals.set(at, (n = this.normalAt(faceAt(at), track.at(at))));
-        return n;
-      };
-      // Which side of an edge the face is on is the same all along it, and clearest at its middle.
-      const sides = new Map<number, number>();
-      const across = (at: number) => norm(cross(normal(at), track.tangent(at)));
-      const out = (at: number) => {
-        const edge = track.edgeAt(at);
-        let side = sides.get(edge);
-        if (side === undefined) {
-          const mid = track.middleOf(edge), step = Math.min(0.01, track.length * 1e-3), p = track.at(mid), d = across(mid);
-          const off = (q: number) => k.distanceBetween(faceAt(mid), k.makeVertex(...add(p, scale(d, q))));
-          sides.set(edge, (side = off(step) > off(-step) ? 1 : -1));
-        }
-        return scale(across(at), side);
-      };
-      // Only edges with one face beside them can be used, and only they are looked at.
-      const breaks = this.knotCrossings(track, (at) => {
-        const f = beside[track.edgeAt(at)]!;
-        return f.length === 1 ? f[0] : undefined;
-      });
-      return { normal, out, breaks };
+      return this.supportAlong(track, edges, this.selectFaces(where, e.shape, e, [ref.tangent]), (count) =>
+        fail(`section ${i + 1} has ${count || "no"} ${ref.tangent} faces along it`, "tangent must name one face beside each edge of the section."));
     };
     const last = sections.length - 1;
     const support = { start: supportOf(0), end: supportOf(last) };
@@ -1278,6 +1262,44 @@ class Evaluator {
       return square.start || square.end ? this.track3d(this.spineEdges(g, square).map((e) => ({ e, back: false })), false) : track;
     });
     return blendSections(sections.map((c) => c.track), laid, support, fail);
+  }
+
+  /**
+   * How a surface leaves the faces beside a track's edges tangent to them: their normal, the way across the track away
+   * from them, and where the track crosses their knot lines. fail gets how many faces are beside an edge, when not one.
+   */
+  supportAlong(track: Track, edges: ShapeHandle[], faces: ShapeHandle[], fail: (count: number) => never): Support {
+    const k = this.k;
+    const beside = edges.map((edge) => faces.filter((f) => k.getSubShapes(f, "edge").some((x) => k.isSame(x, edge))));
+    const faceAt = (at: number) => {
+      const f = beside[track.edgeAt(at)]!;
+      return f.length === 1 ? f[0]! : fail(f.length);
+    };
+    const normals = new Map<number, Vec3>();
+    const normal = (at: number) => {
+      let n = normals.get(at);
+      if (!n) normals.set(at, (n = this.normalAt(faceAt(at), track.at(at))));
+      return n;
+    };
+    // Which side of an edge the face is on is the same all along it, and clearest at its middle.
+    const sides = new Map<number, number>();
+    const across = (at: number) => norm(cross(normal(at), track.tangent(at)));
+    const out = (at: number) => {
+      const edge = track.edgeAt(at);
+      let side = sides.get(edge);
+      if (side === undefined) {
+        const mid = track.middleOf(edge), step = Math.min(0.01, track.length * 1e-3), p = track.at(mid), d = across(mid);
+        const off = (q: number) => k.distanceBetween(faceAt(mid), k.makeVertex(...add(p, scale(d, q))));
+        sides.set(edge, (side = off(step) > off(-step) ? 1 : -1));
+      }
+      return scale(across(at), side);
+    };
+    // Only edges with one face beside them can be used, and only they are looked at.
+    const breaks = this.knotCrossings(track, (at) => {
+      const f = beside[track.edgeAt(at)]!;
+      return f.length === 1 ? f[0] : undefined;
+    });
+    return { normal, out, breaks };
   }
 
   /**
@@ -1416,6 +1438,12 @@ class Evaluator {
       const name = x.rims.get(this.hash(e));
       return name === undefined ? [] : [{ s: e, name }];
     });
+    if (s.op === "trim" && s.with.length) {
+      const other = this.surfaceOf(s.with[0] as Surface);
+      return this.trimBoth(s, base, other, [...rimsIn(base), ...rimsIn(other)]);
+    }
+    if (s.op === "trim") return this.trim(s, base, rimsIn(base));
+    if (s.op === "fillet") return this.filletSheet(s, base, rimsIn(base));
     if (s.op === "cut") {
       const tools = s.with.map((t) => this.eval(t as Solid));
       const ev = k.booleanOp(BooleanOp.Cut, [base.shape], tools.map((t) => t.shape), { inputFaceHashes: [...base.tags.keys()], hashUpperBound: HASH_BOUND });
@@ -1443,6 +1471,312 @@ class Evaluator {
     const near = this.faces(shape).reduce((a, b) => (k.distanceBetween(b, k.makeVertex(...p)) < k.distanceBetween(a, k.makeVertex(...p)) ? b : a));
     if (dot(this.normalAt(near, p), this.normalAt(f, p)) < 0) shape = k.reverseShape(shape);
     return { shape, tags: this.renamed(shape, all), rims: this.rimsOf(shape, all.flatMap(rimsIn), 10 * FIT) };
+  }
+
+  /**
+   * A surface split by curves pulled onto it along its normal. Each curve edge makes a ribbon through its points along
+   * the normal at the nearest surface point, lofted through those lines so it passes through each, and the ribbons
+   * split the surface. The pieces that hold the keep points, joined across edges the ribbons did not make, are kept.
+   */
+  trim(s: SurfaceOp, base: SurfaceFaces, rims: Array<{ s: ShapeHandle; name: string }>): SurfaceFaces {
+    const k = this.k, { curves, keep } = s.trimBy!, faces = this.faces(base.shape), name = s.name ?? "trim";
+    const fail = (msg: string, hint: string) => new CadError("BAD_SURFACE", msg, s.src, hint);
+    const nearest = (p: Vec3) => faces.map((f) => {
+      const q = tuple(k.projectPointOnFace(f, vec(p)));
+      return { f, q, d: Math.hypot(...sub(p, q)) };
+    }).reduce((a, b) => (b.d < a.d ? b : a));
+    // A spline's ribbon passes along the normal through the points it is drawn through and no more, so it stays light;
+    // a line or arc's through LINE_SAMPLES points along it.
+    const LINE_SAMPLES = 8;
+    const ribbons = Object.entries(curves).flatMap(([key, spine]) => {
+      let last: Vec3 | undefined;
+      const lines = this.spineEdges(spine).map((e, i) => {
+        const seg = spine.segments[i]!, { first, last: end } = k.curveParameters(e);
+        const ts = seg.t === "spline"
+          ? [first, ...seg.through.slice(0, -1).map((p) => k.projectPointOnEdge(e, vec(p)).parameter), end]
+          : Array.from({ length: LINE_SAMPLES + 1 }, (_, j) => first + ((end - first) * j) / LINE_SAMPLES);
+        return ts.map((t) => {
+          const p = tuple(k.curvePointAtParam(e, t)), { f, q } = nearest(p);
+          let n = this.normalAt(f, q);
+          // Faces may disagree on which side is out; the ribbon must not twist.
+          if (last && dot(n, last) < 0) n = scale(n, -1);
+          last = n;
+          return { p, n, off: Math.abs(dot(sub(p, q), n)) };
+        });
+      });
+      // Long enough along the normal to cross the surface under every point.
+      const d = 1 + 2 * Math.max(...lines.flat().map((x) => x.off));
+      return lines.map((pts) => {
+        const wires = pts.map(({ p, n }) => k.makeWire([k.makeLineEdge(vec(sub(p, scale(n, d))), vec(add(p, scale(n, d))))]));
+        return { s: k.loft(wires, false, false), name: `${name}.${key}` };
+      });
+    });
+    const pieces = this.faces(k.split(base.shape, ribbons.map((r) => r.s)));
+
+    // Edges on a ribbon divide pieces; every other shared edge joins them.
+    const tol = 1e-5, cuts = new Set<number>(), byEdge = new Map<number, number[]>();
+    const onRibbon = (e: ShapeHandle) => {
+      const { first, last } = k.curveParameters(e), at = k.makeVertex(...tuple(k.curvePointAtParam(e, (first + last) / 2)));
+      return ribbons.some((r) => k.distanceBetween(r.s, at) < tol);
+    };
+    pieces.forEach((f, i) => {
+      for (const e of k.getSubShapes(f, "edge")) {
+        const h = this.hash(e);
+        if (!byEdge.has(h)) {
+          byEdge.set(h, []);
+          if (onRibbon(e)) cuts.add(h);
+        }
+        byEdge.get(h)!.push(i);
+      }
+    });
+    const kept = new Set<number>(), todo = keep.map((p) => {
+      const at = k.makeVertex(...p);
+      return pieces.reduce((a, f, i) => (k.distanceBetween(f, at) < k.distanceBetween(pieces[a]!, at) ? i : a), 0);
+    });
+    while (todo.length) {
+      const i = todo.pop()!;
+      if (kept.has(i)) continue;
+      kept.add(i);
+      for (const e of k.getSubShapes(pieces[i]!, "edge")) if (!cuts.has(this.hash(e))) todo.push(...byEdge.get(this.hash(e))!);
+    }
+    if (kept.size === pieces.length) {
+      throw fail("trim kept the whole surface", "Close each curve, or run it past the surface's edges, so it cuts a piece off.");
+    }
+    const shells = this.sewn([...kept].map((i) => pieces[i]!), 1e-6);
+    const shape = shells.length === 1 ? shells[0]! : k.makeCompound(shells);
+    return { shape, tags: this.renamed(shape, [base]), rims: this.rimsOf(shape, [...rims, ...ribbons], tol) };
+  }
+
+  /** A face's normal at the surface point nearest p, turned with the face, so it agrees with its shell's other faces. */
+  facing(f: ShapeHandle, p: Vec3): Vec3 {
+    const n = this.normalAt(f, p);
+    return this.k.shapeOrientation(f) === "reversed" ? scale(n, -1) : n;
+  }
+
+  /** A sewn sheet turned over where needed so that at a point of a face it came from, its normal agrees with that face's. */
+  facingAs(shape: ShapeHandle, from: ShapeHandle): ShapeHandle {
+    const k = this.k, p = tuple(k.projectPointOnFace(from, vec(this.pointOn(from)))), at = k.makeVertex(...p);
+    const near = this.faces(shape).reduce((a, b) => (k.distanceBetween(b, at) < k.distanceBetween(a, at) ? b : a));
+    return dot(this.facing(near, p), this.facing(from, p)) < 0 ? k.reverseShape(shape) : shape;
+  }
+
+  /**
+   * Two surfaces split where they cross, in one pass so the pieces share the new edges, and the pieces that hold the
+   * keep points, joined across the edges the split did not make, sewn into one sheet whose normal agrees with the first's.
+   */
+  trimBoth(s: SurfaceOp, base: SurfaceFaces, other: SurfaceFaces, rims: Array<{ s: ShapeHandle; name: string }>): SurfaceFaces {
+    const k = this.k, keep = s.trimBy!.keep;
+    const fail = (msg: string, hint: string) => new CadError("BAD_SURFACE", msg, s.src, hint);
+    const pieces = this.faces(k.booleanOp(BooleanOp.Fuse, [base.shape], [other.shape]).result);
+    // Each piece came from the surface it lies on.
+    const mine = this.faces(base.shape);
+    const from = pieces.map((f) => {
+      const at = k.makeVertex(...tuple(k.projectPointOnFace(f, vec(this.pointOn(f)))));
+      return mine.some((b) => k.distanceBetween(b, at) < 1e-6) ? 0 : 1;
+    });
+    // An edge with pieces of both beside it is where they cross; every other shared edge joins pieces.
+    const byEdge = new Map<number, number[]>();
+    pieces.forEach((f, i) => {
+      for (const e of k.getSubShapes(f, "edge")) byEdge.set(this.hash(e), [...(byEdge.get(this.hash(e)) ?? []), i]);
+    });
+    const cuts = new Set([...byEdge].filter(([, at]) => new Set(at.map((i) => from[i])).size === 2).map(([h]) => h));
+    if (!cuts.size) throw fail("the surfaces do not cross", "Trim by a surface that runs through this one.");
+    const kept = new Set<number>(), todo = keep.map((p) => {
+      const at = k.makeVertex(...p);
+      return pieces.reduce((a, f, i) => (k.distanceBetween(f, at) < k.distanceBetween(pieces[a]!, at) ? i : a), 0);
+    });
+    while (todo.length) {
+      const i = todo.pop()!;
+      if (kept.has(i)) continue;
+      kept.add(i);
+      for (const e of k.getSubShapes(pieces[i]!, "edge")) if (!cuts.has(this.hash(e))) todo.push(...byEdge.get(this.hash(e))!);
+    }
+    if (new Set([...kept].map((i) => from[i])).size < 2) throw fail("trim kept pieces of only one surface", "Give a keep point on the piece of each surface to keep.");
+    const shells = this.sewn([...kept].map((i) => pieces[i]!), 1e-6);
+    if (shells.length !== 1) throw fail("the kept pieces do not join into one sheet", "Keep pieces that meet where the surfaces cross.");
+    const first = [...kept].find((i) => from[i] === 0)!;
+    const shape = this.facingAs(shells[0]!, pieces[first]!);
+    return { shape, tags: this.renamed(shape, [base, other]), rims: this.rimsOf(shape, rims, 1e-5) };
+  }
+
+  /**
+   * A sheet with the selected edges between its faces rounded. A ball of radius r rolled along each chain, on the side
+   * where its two faces meet at less than a flat angle, touches each face along a line; the faces are cut back to those
+   * lines along their normals, as trim cuts, and a strip blended tangent to both fills the gap.
+   */
+  filletSheet(s: SurfaceOp, base: SurfaceFaces, rims: Array<{ s: ShapeHandle; name: string }>): SurfaceFaces {
+    const k = this.k, { edges: sel, r } = s.filletBy!, where: Where = { op: "fillet", src: s.src }, name = s.name ?? "fillet";
+    const fail = (msg: string, hint: string): never => {
+      throw new CadError("BAD_SURFACE", msg, s.src, hint);
+    };
+    const faces = this.faces(base.shape), chosen = this.selectEdges(where, base.shape, base, sel);
+    const besideOf = (e: ShapeHandle) => faces.filter((f) => k.getSubShapes(f, "edge").some((x) => k.isSame(x, e)));
+    const onFace = (f: ShapeHandle, p: Vec3) => tuple(k.projectPointOnFace(f, vec(p)));
+    const ribbons: Array<{ s: ShapeHandle; chain: number; side: 0 | 1; faces: ShapeHandle[] }> = [];
+    const chains = this.chainsOf(where, chosen);
+    chains.forEach(({ track, edges }, ci) => {
+      const count = Math.min(64, Math.max(12, Math.ceil(track.length / r)));
+      type Contact = { q: Vec3; n: Vec3; f: ShapeHandle };
+      const found: Array<[Contact, Contact] | { miss: Vec3 }> = [];
+      for (let i = 0; i <= count; i++) {
+        const t = track.closed && i === count ? 0 : (track.length * i) / count, p = track.at(t), T = track.tangent(t);
+        const pair = besideOf(edges[track.edgeAt(t)]!);
+        if (pair.length !== 2) fail(`an edge at [${p.map(round)}] has ${pair.length} faces beside it`, "fillet rounds edges between two faces of a sheet.");
+        // Into each face, square to the edge: the way that stays on the face, which ends at the edge.
+        const into = (f: ShapeHandle) => {
+          // Far enough out that the face's curve does not hide which way it lies, close enough to stay on it.
+          const d = norm(cross(T, this.normalAt(f, p))), e = Math.min(1, r / 2);
+          const off = (q: number) => k.distanceBetween(f, k.makeVertex(...add(p, scale(d, q))));
+          return off(e) < off(-e) ? d : scale(d, -1);
+        };
+        // The ball sits in the wedge between the faces, under a flat angle, along its middle. Each face's normal is
+        // taken toward it, whichever way the face is turned.
+        const [d0, d1] = [into(pair[0]!), into(pair[1]!)], mid = add(d0, d1);
+        if (Math.hypot(...mid) < 0.02) fail(`the faces meet nearly flat at [${p.map(round)}], so there is no corner to round`, "Fillet edges where the faces meet at an angle.");
+        const b = norm(mid);
+        // The faces keep their sides along the chain: the first lies on the same side of the wedge's middle throughout.
+        const [f1, f2] = (dot(d0, cross(b, T)) > 0 ? pair : [pair[1]!, pair[0]!]) as [ShapeHandle, ShapeHandle];
+        const toward = (f: ShapeHandle) => (dot(this.normalAt(f, p), b) > 0 ? 1 : -1), s1 = toward(f1), s2 = toward(f2);
+        const n1 = (q: Vec3) => scale(this.normalAt(f1, q), s1), n2 = (q: Vec3) => scale(this.normalAt(f2, q), s2);
+        // The ball's center: r from both faces, in the plane square to the edge. Each step puts it r off both faces'
+        // tangent planes at their points nearest it, which meets at once for planes and in a few steps for curved faces.
+        // It starts on the wedge's middle, as for two planes.
+        const half = Math.acos(Math.min(1, Math.max(-1, dot(d0, d1)))) / 2;
+        let c = add(p, scale(b, r / Math.max(Math.sin(half), 0.05)));
+        let q1 = p, q2 = p, gap = Infinity;
+        for (let it = 0; it < 30 && gap > 1e-7; it++) {
+          q1 = onFace(f1, c);
+          q2 = onFace(f2, c);
+          const m1 = n1(q1), m2 = n2(q2);
+          gap = Math.abs(dot(sub(c, q1), m1) - r) + Math.abs(dot(sub(c, q2), m2) - r) + Math.hypot(...sub(sub(c, q1), scale(m1, dot(sub(c, q1), m1))));
+          // Rows m1, m2, T against r + m1.q1, r + m2.q2, T.p, by Cramer's rule.
+          const rhs = [r + dot(m1, q1), r + dot(m2, q2), dot(T, p)], det = dot(m1, cross(m2, T));
+          if (Math.abs(det) < 1e-9) break;
+          c = scale(add(add(scale(cross(m2, T), rhs[0]!), scale(cross(T, m1), rhs[1]!)), scale(cross(m1, m2), rhs[2]!)), 1 / det);
+        }
+        if (gap > 1e-4 || Math.hypot(...sub(q1, p)) < 1e-6 || Math.hypot(...sub(q2, p)) < 1e-6) {
+          found.push({ miss: p });
+          continue;
+        }
+        found.push([{ q: q1, n: n1(q1), f: f1 }, { q: q2, n: n2(q2), f: f2 }]);
+      }
+      // Near an open chain's ends the ball can reach past where a face's surface ends, and is left out there: the lines
+      // are carried on past the ends anyway. Anywhere else it does not fit.
+      const fits = (x: (typeof found)[number]): x is [Contact, Contact] => !("miss" in x);
+      const [lo, hi] = track.closed ? [0, found.length - 1] : [found.findIndex(fits), found.findLastIndex(fits)];
+      const miss = found.slice(Math.max(lo, 0), hi + 1).find((x) => !fits(x)) ?? (hi - lo < 2 ? found[0] : undefined);
+      if (miss) {
+        const p = "miss" in miss ? miss.miss : track.at(0);
+        fail(`a ball of radius ${r} does not fit between the faces at [${p.map(round)}]`, "Use a smaller radius, or round faces wider than the fillet.");
+      }
+      const contacts = found.slice(lo, hi + 1).filter(fits);
+      // Each side's ribbon passes along the normal through its contacts, and runs on past an open chain's ends so it
+      // cuts its face clean through.
+      for (const side of [0, 1] as const) {
+        const line = contacts.map((x) => x[side]);
+        if (!track.closed) {
+          // A contact line stops short of where the chain meets the sheet's edge, so it is carried on straight until
+          // it is well off its face.
+          // It walks on along the face's surface: past the face's edge, or where the surface itself ends, it is done.
+          const ext = (a: typeof line[number], b: typeof line[number]) => {
+            let at = a.q, d = norm(sub(a.q, b.q));
+            for (let i = 0; i < 80; i++) {
+              const raw = add(at, scale(d, r / 2)), q = onFace(a.f, raw);
+              // The normal there, turned the way the contacts' are.
+              const along = (x: Vec3) => {
+                const n = this.normalAt(a.f, x);
+                return dot(n, a.n) < 0 ? scale(n, -1) : n;
+              };
+              if (Math.hypot(...sub(raw, q)) > r / 4) return { ...a, q: raw, n: along(at) };
+              if (k.distanceBetween(a.f, k.makeVertex(...q)) > 1e-6) return { ...a, q, n: along(q) };
+              d = norm(sub(q, at));
+              at = q;
+            }
+            return fail(`the fillet's edge at [${a.q.map(round)}] does not leave its face`, "Fillet an edge that runs to the sheet's edges.");
+          };
+          line.unshift(ext(line[0]!, line[1]!));
+          line.push(ext(line.at(-1)!, line.at(-2)!));
+        }
+        const h = r / 2;
+        const wires = line.map(({ q, n }) => k.makeWire([k.makeLineEdge(vec(sub(q, scale(n, h))), vec(add(q, scale(n, h))))]));
+        ribbons.push({ s: k.loft(wires, false, false), chain: ci, side, faces: [...new Set(contacts.map((x) => x[side].f))] });
+      }
+    });
+    // Each ribbon cuts only the faces on its own side: near a chain's end one can reach across to the other side's.
+    const cutBy = new Map<number, ShapeHandle[]>();
+    for (const x of ribbons) for (const f of x.faces) cutBy.set(this.hash(f), [...(cutBy.get(this.hash(f)) ?? []), x.s]);
+    const pieces = faces.flatMap((f) => {
+      const tools = cutBy.get(this.hash(f));
+      return tools ? this.faces(k.split(f, tools)) : [f];
+    });
+    const tol = 1e-5, midOf = (e: ShapeHandle) => {
+      const { first, last } = k.curveParameters(e);
+      return k.makeVertex(...tuple(k.curvePointAtParam(e, (first + last) / 2)));
+    };
+    const byEdge = new Map<number, { e: ShapeHandle; at: number[] }>();
+    pieces.forEach((f, i) => {
+      for (const e of k.getSubShapes(f, "edge")) {
+        const h = this.hash(e), x = byEdge.get(h);
+        if (x) x.at.push(i);
+        else byEdge.set(h, { e, at: [i] });
+      }
+    });
+    const ribbonOf = new Map<number, number>();
+    for (const [h, { e }] of byEdge) {
+      if (k.curveLength(e) < 1e-7) continue;
+      const m = midOf(e), i = ribbons.findIndex((x) => k.distanceBetween(x.s, m) < tol);
+      if (i >= 0) ribbonOf.set(h, i);
+    }
+    // The strip between the ribbons holds the rounded edges; it is what goes.
+    const gone = new Set<number>(), todo: number[] = [];
+    for (const { e, at } of byEdge.values()) {
+      if (k.curveLength(e) < 1e-7) continue;
+      const m = midOf(e);
+      if (chosen.some((c) => k.distanceBetween(c, m) < tol)) todo.push(...at);
+    }
+    while (todo.length) {
+      const i = todo.pop()!;
+      if (gone.has(i)) continue;
+      gone.add(i);
+      for (const e of k.getSubShapes(pieces[i]!, "edge")) if (!ribbonOf.has(this.hash(e))) todo.push(...byEdge.get(this.hash(e))!.at);
+    }
+    const left = pieces.filter((_, i) => !gone.has(i));
+    if (!left.length) fail("the fillet would remove the whole sheet", "Use a smaller radius.");
+    // The edges each ribbon left on the kept side, as the strip's sections.
+    const strips: ShapeHandle[] = [];
+    chains.forEach((_, ci) => {
+      const sides = ([0, 1] as const).map((side) => {
+        const edges = [...byEdge].filter(([h, { at }]) => {
+          const i = ribbonOf.get(h);
+          return i !== undefined && ribbons[i]!.chain === ci && ribbons[i]!.side === side && at.some((x) => gone.has(x)) && at.some((x) => !gone.has(x));
+        }).map(([, { e }]) => e);
+        // Each face was cut on its own, so where the cut crosses from one face to the next its ends can part a little.
+        const found = this.chainsOf(where, edges, FIT);
+        if (found.length !== 1) fail(`the fillet's edge on one face makes ${found.length} chains`, "Use a smaller radius, or round an edge that runs between the same two faces.");
+        return found[0]!;
+      });
+      const [a, b] = sides as [typeof sides[0], typeof sides[0]];
+      // The second section runs the way the first does.
+      const flip = Math.hypot(...sub(b.track.at(0), a.track.at(0))) > Math.hypot(...sub(b.track.at(b.track.length), a.track.at(0)));
+      const bTrack = flip ? this.track3d([...b.chain].reverse().map((c) => ({ e: c.e, back: !c.back })), b.closed) : b.track;
+      const bEdges = flip ? [...b.edges].reverse() : b.edges;
+      const support = (track: Track, edges: ShapeHandle[]) => this.supportAlong(track, edges, left, (n) =>
+        fail(`the fillet's edge has ${n || "no"} faces beside it`, "Use a smaller radius."));
+      const net = blendSections([a.track, bTrack], [], { start: support(a.track, a.edges), end: support(bTrack, bEdges) },
+        (msg, hint) => fail(`the fillet's strip: ${msg}`, hint));
+      const [u, v] = this.netKnots(net);
+      strips.push(k.nurbsSurface({
+        degreeU: net.degree[0], degreeV: net.degree[1], poles: net.net.map((row) => row.map(vec)),
+        knotsU: u.knots, knotsV: v.knots, multiplicitiesU: u.mults, multiplicitiesV: v.mults,
+      }));
+    });
+    // The strip is fitted, so it misses the edges it leaves by up to FIT.
+    const shells = this.sewn([...left, ...strips], 10 * FIT);
+    if (shells.length !== 1) fail("the fillet does not join the sheet into one", "Use a smaller radius.");
+    const shape = this.facingAs(shells[0]!, left[0]!);
+    const kept: SurfaceFaces = { shape: k.makeCompound(left), tags: this.renamed(k.makeCompound(left), [base]), rims: new Map() };
+    const strip: SurfaceFaces = { shape: k.makeCompound(strips), tags: new Map(strips.map((f) => [this.hash(f), { name }])), rims: new Map() };
+    return { shape, tags: this.renamed(shape, [kept, strip]), rims: this.rimsOf(shape, rims, 1e-5) };
   }
 
   /** The surfaces a surface is made from, itself if it is not a cut or union. */
@@ -2628,7 +2962,15 @@ class Evaluator {
     const k = this.k;
     let wire = k.makeWire(edges.flatMap((e) => k.getSubShapes(e, "edge")));
     for (const distance of p.offsets ?? []) {
-      const wires = k.getSubShapes(k.offsetWire2D(wire, distance, JoinType.Intersection), "wire");
+      // The kernel keeps corners sharp, but fails where two edges join a fraction of a degree off tangent, as edges
+      // sewn from fitted faces can; there it rounds the corners instead.
+      let made: ShapeHandle;
+      try {
+        made = k.offsetWire2D(wire, distance, JoinType.Intersection);
+      } catch {
+        made = k.offsetWire2D(wire, distance, JoinType.Arc);
+      }
+      const wires = k.getSubShapes(made, "wire");
       if (wires.length !== 1 || wires[0] === undefined) {
         throw new CadError(
           "BAD_OFFSET",
