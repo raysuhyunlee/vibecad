@@ -490,6 +490,37 @@ button { font: inherit; color: inherit; }
 .sheet::backdrop { background: #0006; }
 .sheet header { display: flex; align-items: center; justify-content: space-between; padding: var(--s2) var(--s2) var(--s2) var(--s4); border-bottom: 1px solid var(--line); }
 .sheet header .name { font-weight: 600; }
+.calls-panel footer { display: flex; align-items: center; justify-content: flex-end; gap: var(--s3); padding: var(--s2); border-top: 1px solid var(--line); }
+.calls-panel header { display: flex; align-items: center; justify-content: space-between; padding: var(--s2) var(--s2) var(--s2) var(--s4); border-bottom: 1px solid var(--line); }
+.calls-panel header .name { font-weight: 600; }
+.calls-error { flex: 1; min-width: 0; color: var(--danger); font-size: var(--font-sm); }
+#call-edit { width: min(640px, calc(100vw - 2 * var(--s4))); }
+.calls { max-height: min(480px, 60vh); overflow: auto; padding: var(--s3) var(--s4); font: var(--font-sm)/1.6 var(--mono); }
+.calls .call { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px; }
+.calls .call + .call { margin-top: var(--s1); padding-left: var(--s3); }
+.calls .arg {
+  field-sizing: content;
+  min-width: 3ch;
+  max-width: 100%;
+  padding: 0 var(--s1);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  resize: none;
+}
+.calls .arg:focus { outline: none; border-color: var(--accent); }
+#profile-edit {
+  position: absolute;
+  z-index: 2;
+  top: var(--s3);
+  right: var(--s3);
+  width: min(420px, calc(100% - 2 * var(--s3)));
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+}
 #history-list { max-height: min(420px, 60vh); overflow-y: auto; padding: var(--s2); }
 #history-list .note { padding: var(--s1) var(--s2); color: var(--muted); }
 #history-error { padding: 0 var(--s4) var(--s4); color: var(--danger); font-size: var(--font-sm); }

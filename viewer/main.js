@@ -180,6 +180,7 @@ async function loadModel() {
   openNet(netKey);
   peek = null;
   setPeek(peekKey);
+  refreshProfileEditor();
   // The open net's numbers may have just been written, so its source shows as it is now.
   if (net) showSource(net.surface.src);
   applyPose();
@@ -690,6 +691,231 @@ async function undoNetMove() {
     drawNetSurface();
   }
 }
+// --- Editing calls: a feature's or surface's arguments in a modal, a sketch's calls in the profile editor ---
+// Arguments are edited as source text; a profile's points written as two numbers can also be dragged.
+async function readCalls(src, chain) {
+  const res = await post("/source/calls", { file: src.file, line: src.line, col: src.col, chain });
+  const d = await res.json().catch(() => ({ error: "The app could not reach its server." }));
+  if (!res.ok) throw new Error(d.error);
+  return d.calls;
+}
+/** Writes text spans into a file; the save rebuilds the model. Returns an error, or null. */
+async function writeEdits(file, edits) {
+  const res = await post("/source/edit", { file, edits });
+  if (res.ok) return null;
+  return (await res.json().catch(() => ({}))).error ?? "The app could not reach its server.";
+}
+/** The calls as code with a field per argument, and the edits made in them. Enter applies; Shift+Enter breaks a line. */
+function callFields(calls, apply) {
+  const fields = [];
+  const els = calls.map((c, n) => {
+    const el = document.createElement("div");
+    el.className = "call";
+    el.append(`${n ? "." : ""}${c.name}(`);
+    c.args.forEach((a, k) => {
+      const t = document.createElement("textarea");
+      t.className = "arg";
+      t.rows = 1;
+      t.spellcheck = false;
+      t.value = a.text;
+      t.setAttribute("aria-label", `${c.name} argument ${k + 1}`);
+      t.onkeydown = (e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          apply();
+        }
+      };
+      fields.push({ arg: a, input: t });
+      el.append(t);
+      if (k + 1 < c.args.length) el.append(",");
+    });
+    el.append(")");
+    return el;
+  });
+  const edits = () => fields.filter((f) => f.input.value !== f.arg.text)
+    .map((f) => ({ start: f.arg.start, end: f.arg.end, old: f.arg.text, text: f.input.value }));
+  return { els, edits };
+}
+function callsError(id, text) {
+  $(id).textContent = text;
+  $(id).hidden = !text;
+}
+
+let callEdit = null; // the call open in the modal: { src, fields }
+async function editCall(src, label) {
+  callEdit = null;
+  callsError("call-edit-error", "");
+  $("call-edit-title").textContent = label;
+  $("call-edit-body").replaceChildren();
+  $("call-edit").showModal();
+  try {
+    const fields = callFields(await readCalls(src, false), applyCall);
+    callEdit = { src, fields };
+    $("call-edit-body").replaceChildren(...fields.els);
+    $("call-edit-body").querySelector("textarea")?.focus();
+  } catch (e) {
+    callsError("call-edit-error", `Could not read the call: ${e.message}`);
+  }
+}
+async function applyCall() {
+  if (!callEdit) return;
+  const edits = callEdit.fields.edits();
+  const error = edits.length ? await writeEdits(callEdit.src.file, edits) : null;
+  if (error) return callsError("call-edit-error", `Could not write the change: ${error}`);
+  $("call-edit").close();
+}
+$("call-edit-apply").onclick = applyCall;
+$("call-edit-close").onclick = () => $("call-edit").close();
+
+let profileEdit = null; // { key, path, sketch, fields, points, group, dots }
+let profileDrag = null; // { i, plane, moved }
+/** Opens a sketch in the profile editor: shown over the ghosted model, with its calls to edit and its literal points to drag. */
+function openProfileEditor(path, owner, sketch) {
+  const key = peekId(path, owner, sketch);
+  closeProfileEditor();
+  setPeek(key);
+  showSource(sketch.src);
+  renderDesign();
+  if (peekKey !== key) return;
+  profileEdit = { key, path, sketch, fields: null, points: [], group: null, dots: null };
+  $("profile-edit-title").textContent = sketch.name;
+  $("profile-edit").hidden = false;
+  loadProfileEditor();
+}
+function closeProfileEditor() {
+  if (!profileEdit) return;
+  if (profileEdit.group) {
+    world.remove(profileEdit.group);
+    disposeTree(profileEdit.group);
+  }
+  profileEdit = profileDrag = null;
+  $("profile-edit").hidden = true;
+  $("profile-edit-body").replaceChildren();
+}
+/** Reads the sketch's calls again, as after a write or a rebuild, which can move them. */
+async function loadProfileEditor() {
+  const pe = profileEdit;
+  callsError("profile-edit-error", "");
+  let calls;
+  try {
+    calls = await readCalls(pe.sketch.src, true);
+  } catch (e) {
+    if (profileEdit === pe) callsError("profile-edit-error", `Could not read the sketch: ${e.message}`);
+    return;
+  }
+  if (profileEdit !== pe) return;
+  pe.fields = callFields(calls, applyProfile);
+  $("profile-edit-body").replaceChildren(...pe.fields.els);
+  // Points move only in a part file's own view, on a flat sketch.
+  const solo = model.parts.length === 1 && pe.path === "";
+  const f = pe.sketch.frame;
+  pe.points = solo && f ? calls.flatMap((c) => c.args.flatMap((a) => a.points)).map((p) => ({ ...p, pos: framePoint(f, p.at) })) : [];
+  drawProfilePoints();
+}
+const framePoint = (f, [u, v]) => f.at.map((a, i) => a + u * f.x[i] + v * f.y[i]);
+function drawProfilePoints() {
+  const pe = profileEdit;
+  if (pe.group) {
+    world.remove(pe.group);
+    disposeTree(pe.group);
+  }
+  pe.group = pe.dots = null;
+  if (!pe.points.length) return;
+  const at = [], colors = [], free = new THREE.Color(accent), held = new THREE.Color(0xffffff);
+  pe.points.forEach((p, i) => {
+    at.push(...p.pos);
+    const c = profileDrag?.i === i ? held : free;
+    colors.push(c.r, c.g, c.b);
+  });
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(at, 3));
+  g.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+  pe.dots = new THREE.Points(g, netPointMaterial);
+  pe.dots.renderOrder = 6;
+  pe.group = new THREE.Group();
+  pe.group.add(pe.dots);
+  bindPose(pe.group, parts.get(pe.path).matrix);
+  world.add(pe.group);
+}
+async function applyProfile() {
+  const pe = profileEdit;
+  if (!pe?.fields) return;
+  const edits = pe.fields.edits();
+  if (!edits.length) return;
+  const error = await writeEdits(pe.sketch.src.file, edits);
+  if (error) return callsError("profile-edit-error", `Could not write the change: ${error}`);
+  loadProfileEditor();
+}
+/** After a rebuild: the sketch as the new model has it, or the editor closes when it is gone. */
+function refreshProfileEditor() {
+  if (!profileEdit) return;
+  if (peekKey !== profileEdit.key) return closeProfileEditor();
+  const info = parts.get(profileEdit.path)?.info;
+  const sketch = [...(info?.steps ?? []), ...(info?.surfaces ?? [])]
+    .flatMap((o) => (o.sketches ?? []).filter((s) => peekId(profileEdit.path, o, s) === profileEdit.key))[0];
+  if (!sketch) return closeProfileEditor();
+  profileEdit.sketch = sketch;
+  loadProfileEditor();
+}
+$("profile-edit-apply").onclick = applyProfile;
+$("profile-edit-close").onclick = () => {
+  setPeek(null);
+  renderDesign();
+};
+/** The profile point nearest the pointer on screen, within NET_PX. */
+function pickProfilePoint(e) {
+  if (!profileEdit?.points.length) return null;
+  const r = stage.getBoundingClientRect(), v = new THREE.Vector3(), matrix = parts.get(profileEdit.path).matrix;
+  let best = null;
+  profileEdit.points.forEach((p, i) => {
+    v.fromArray(p.pos).applyMatrix4(matrix).project(camera);
+    if (Math.abs(v.z) > 1) return;
+    const d = Math.hypot(((v.x + 1) / 2) * r.width - (e.clientX - r.left), ((1 - v.y) / 2) * r.height - (e.clientY - r.top));
+    if (d <= NET_PX && (!best || d < best.d)) best = { i, d };
+  });
+  return best;
+}
+function startProfileDrag(e, hit) {
+  const f = profileEdit.sketch.frame, matrix = parts.get(profileEdit.path).matrix;
+  const at = new THREE.Vector3().fromArray(f.at).applyMatrix4(matrix);
+  const x = new THREE.Vector3().fromArray(f.x).transformDirection(matrix), y = new THREE.Vector3().fromArray(f.y).transformDirection(matrix);
+  // The point moves in its sketch's plane.
+  profileDrag = { i: hit.i, plane: new THREE.Plane().setFromNormalAndCoplanarPoint(x.cross(y).normalize(), at), moved: false };
+  controls.enabled = false;
+  canvas.setPointerCapture(e.pointerId);
+  drawProfilePoints();
+}
+function moveProfileDrag(e) {
+  raycaster.setFromCamera(ndc(e), camera);
+  const p = raycaster.ray.intersectPlane(profileDrag.plane, new THREE.Vector3());
+  if (!p) return;
+  p.applyMatrix4(parts.get(profileEdit.path).matrix.clone().invert());
+  const f = profileEdit.sketch.frame, d = p.toArray().map((v, i) => v - f.at[i]);
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const uv = [f.x, f.y].map((axis) => Math.round((dot(d, axis) / dot(axis, axis)) * 100) / 100);
+  const point = profileEdit.points[profileDrag.i];
+  point.next = uv;
+  point.pos = framePoint(f, uv);
+  profileDrag.moved = true;
+  drawProfilePoints();
+  showTip(e, `${profileEdit.sketch.name}  ${uv.join(", ")}`);
+}
+async function endProfileDrag() {
+  const d = profileDrag;
+  profileDrag = null;
+  controls.enabled = !drawMode;
+  $("tip").hidden = true;
+  if (!profileEdit) return;
+  const p = profileEdit.points[d.i];
+  if (!d.moved || !p.next) return drawProfilePoints();
+  const error = await writeEdits(profileEdit.sketch.src.file, [{ start: p.start, end: p.end, old: p.text, text: `[${p.next.join(", ")}]` }]);
+  if (error) {
+    showBanner({ message: "Could not move the point", hint: error });
+    p.pos = framePoint(profileEdit.sketch.frame, p.at);
+  }
+  if (profileEdit) loadProfileEditor();
+}
+
 function showTip(e, text) {
   const tip = $("tip"), r = stage.getBoundingClientRect();
   tip.textContent = text;
@@ -936,6 +1162,8 @@ let stroke = null;
 const canvas = renderer.domElement;
 canvas.addEventListener("pointerdown", (e) => {
   if (e.button !== 0) return;
+  const corner = !drawMode && pickProfilePoint(e);
+  if (corner) return startProfileDrag(e, corner);
   const point = !drawMode && pickNetPoint(e);
   if (point && net.editable[point.i][point.j]) return startDrag(e, point);
   down = { x: e.clientX, y: e.clientY };
@@ -948,6 +1176,13 @@ canvas.addEventListener("pointerdown", (e) => {
 canvas.addEventListener("pointermove", (e) => {
   if (stroke) return extendStroke(e);
   if (dragging) return moveDrag(e);
+  if (profileDrag) return moveProfileDrag(e);
+  const corner = !e.buttons && !drawMode && pickProfilePoint(e);
+  if (corner) {
+    hover(null);
+    canvas.style.cursor = "grab";
+    return showTip(e, `${profileEdit.sketch.name}  ${profileEdit.points[corner.i].at.join(", ")}`);
+  }
   const point = !e.buttons && !drawMode && pickNetPoint(e);
   canvas.style.cursor = point && net.editable[point.i][point.j] ? "grab" : "";
   if (point) {
@@ -973,6 +1208,7 @@ stage.addEventListener("wheel", (e) => {
 }, { capture: true, passive: false });
 canvas.addEventListener("pointerup", (e) => {
   if (dragging) return endDrag();
+  if (profileDrag) return endProfileDrag();
   if (!down) return;
   const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
   down = null;
@@ -1442,7 +1678,8 @@ function featureRows(p, s, depth) {
     showSource(s.src);
     renderDesign();
   });
-  b.title = s.op;
+  b.title = `${s.op}: double-click to edit`;
+  b.ondblclick = () => editCall(s.src, s.name);
   kindIcon(b, opIcon(s.op), s.op);
   indent(b, depth);
   return foldRows(b, peekId(path, s), [
@@ -1454,17 +1691,24 @@ function featureRows(p, s, depth) {
 function surfaceRows(p, s, depth) {
   const id = peekId(p.path, s);
   const b = row(s.name, "", s.net ? netKey === surfaceKey(s) : peekKey === id, () => toggleNet(p.path, s));
-  b.title = s.net ? `${s.op}: click to show its control net` : s.op;
+  b.title = s.net ? `${s.op}: click to show its control net, double-click to edit` : `${s.op}: double-click to edit`;
+  b.ondblclick = () => editCall(s.src, s.name);
   kindIcon(b, s.op === "surface" ? "i-surface" : opIcon(s.op), s.op);
   indent(b, depth);
-  return foldRows(b, id, sketchRows(p.path, s, depth + 1));
+  const byId = new Map(p.steps.map((x) => [x.id, x]));
+  return foldRows(b, id, [
+    ...(s.from ?? []).map((i) => () => surfaceRows(p, p.surfaces[i], depth + 1)),
+    ...(s.tools ?? []).map((t) => () => featureRows(p, byId.get(t), depth + 1)),
+    ...sketchRows(p.path, s, depth + 1),
+  ]);
 }
 /** A row for each sketch or spine of a feature or surface: clicking shows it with the rest ghosted, and its source. */
 function sketchRows(path, owner, depth) {
   return (owner.sketches ?? []).map((s) => () => {
     const id = peekId(path, owner, s);
     const b = row(s.name, "", peekKey === id, () => togglePeek(id, s.src));
-    b.title = "Sketch";
+    b.title = "Sketch: double-click to edit";
+    b.ondblclick = () => openProfileEditor(path, owner, s);
     kindIcon(b, "i-sketch", "Sketch");
     b.insertAdjacentHTML("afterbegin", '<span class="twisty"></span>');
     indent(b, depth);
@@ -1525,6 +1769,7 @@ function setPeek(key) {
     disposeTree(peek.object);
   }
   peek = peekKey = null;
+  if (profileEdit && key !== profileEdit.key) closeProfileEditor();
   if (key) {
     if (playing?.assembly) stopMotion();
     setPreview(null);
@@ -3031,7 +3276,7 @@ function cancelListening() {
 $("mic").onclick = () => (listening ? stopListening() : startListening());
 
 // --- Keyboard ---------------------------------------------------------------
-const typing = () => document.activeElement === input || ["number", "text"].includes(document.activeElement?.type) || $("picker").open;
+const typing = () => document.activeElement === input || ["number", "text", "textarea"].includes(document.activeElement?.type) || $("picker").open || $("call-edit").open;
 addEventListener("keydown", (e) => {
   if (!$("file-menu").hidden && e.key === "Escape") return hideFileMenu();
   if (!$("agent-menu").hidden && e.key === "Escape") return hideAgentMenu();

@@ -262,10 +262,10 @@
 - each row starts with an icon of its kind: assembly, part, body, or the feature's op; a sub-assembly or a placed part also shows its type, and hovering one tints all its parts
 - selecting a part row tints it in the view; hovering it tints it lighter; the grounded part has a pin icon
 - every feature is a row, named transforms and unnamed ones alike, in build order, named by its feature name
-- a feature folds over what it is made from: its surface, then its sketches; a surface folds over its sketches; both start folded
+- a feature folds over what it is made from: its surface, then its sketches; a surface folds over what it is made from: for a cut or union, its surfaces, then a cut's tool features, then its sketches; all start folded
 - a sketch is named by its role, `profile`, `section`, `rail`, `spine` or `guide`, numbered where there are several; a spine counts as one, and a curve taken from a solid's edges does not; an embossed sketch shows as it lies on its face
 - clicking a sketch, or a surface with no net, shows it over the ghosted model, with the source line that drew it; clicking it again, empty space, or `Esc` goes back, and a rebuild keeps it
-- `model.json` lists a feature's `sketches`, each with its name, source and index, `at`, in the part's `sketches` in `meshes.json`, polylines in the part's frame, and its `surface`, an index in the part's `surfaces`; a sketch's source line is not part of a feature's key
+- `model.json` lists a feature's `sketches`, each with its name, source and index, `at`, a flat one's `frame` (its origin and x and y axes in the part's frame), in the part's `sketches` in `meshes.json`, polylines in the part's frame, and its `surface`, an index in the part's `surfaces`; a sketch's source line is not part of a feature's key
 - clicking a feature shows its part as it was after it, the rest ghosted, with its source; clicking it again goes back
 - a part's or body's play button plays its features in build order, 0.7 s each, marking the row playing; each step shows every solid made so far that no later feature has used, tools faint; a translate or rotate moves its input into place; anything else wipes from its input to its result along the extrude's direction, or +z, with a boolean's tools fading as the wipe passes; it ends on the whole model
 - its stop button, clicking a feature, playing a motion or the assembly, or switching tabs stops it
@@ -301,12 +301,19 @@
 
 ## editing surfaces
 
-- `model.json` lists each part's `surfaces`: those it gives, `shown`, then those its features use, each with its name, `op`, sketches and source, and, unless it is a `railRevolveSurface`, its net, degree, weights, and `editable`, per point whether its three numbers are written as numbers in the `surface(...)` call; a surface with no name of its own takes its key in `surfaces`, else `surface<n>`
+- `model.json` lists each part's `surfaces`: those it gives, `shown`, then those its features use, then those a cut or union is made from, each with its name, `op`, sketches and source, and, unless it is a `railRevolveSurface`, its net, degree, weights, and `editable`; a cut or union also lists `from`, its surfaces' indices, and a cut `tools`, its tool steps' ids, per point whether its three numbers are written as numbers in the `surface(...)` call; a surface with no name of its own takes its key in `surfaces`, else `surface<n>`
 - the app draws a shown surface as a two-sided sheet, evaluated in `viewer/nurbs.js` the way the kernel builds it; one with no net is drawn from its kernel mesh, in its part's `sheets` in `meshes.json`, with its faces' edges; `render` draws both, untagged
 - a surface is a row under each feature that uses it in the model tree, and under its part when the part gives it; clicking the row, or a sheet, opens its control net, drawn over the model, and shows its source; clicking again or `Esc` closes it
 - a point the app can move is accent, a computed one grey; a point moves only in a part file's own view, not in an assembly
 - dragging a point moves it in the plane facing the camera, to 0.01; the surface follows live, a sheet in place and a used surface as a faint preview, and on release the server rewrites that point's numbers in the source, and the save rebuilds like any edit
 - Cmd/Ctrl+Z writes back the point's last value; a write that cannot land, because the net is not a literal or the file changed, shows in the banner and the point returns
+
+## editing calls
+
+- double-clicking a feature or surface row opens a modal with the call that made it as code, a field per argument holding its source text; Apply, or Enter, rewrites the changed arguments in the source and the save rebuilds; Shift+Enter breaks a line
+- double-clicking a sketch row opens the profile editor: the sketch shows over the ghosted model, and a panel lists the call that drew it and the calls chained on it, such as a path's segments, each argument a field, applied the same way
+- in a part file's own view, a flat sketch's points written as `[x, y]` with two numbers show as accent dots; dragging one moves it in the sketch's plane, to 0.01, and on release rewrites that point; a spline's tangents are directions, not points
+- an edit whose text changed in the file since it was read is refused and shown; `Esc`, the close button, or showing anything else closes the editor
 
 ## measuring
 

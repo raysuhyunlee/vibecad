@@ -4,7 +4,7 @@
 type Coord = { start: number; end: number } | null;
 
 /** Offset of a 1-based line and column. */
-function offsetOf(text: string, line: number, col: number) {
+export function offsetOf(text: string, line: number, col: number) {
   let at = 0;
   for (let l = 1; l < line; l++) {
     at = text.indexOf("\n", at);

@@ -1546,6 +1546,9 @@ test("a surface trims with solids, joins an eave off its new edge, and thickens 
   closeTo(joined.volume, alone.volume + flap.volume, 1);
   const ids = new Set(joined.faces.map((f) => f.name));
   for (const id of ["t.top.dome", "t.bottom.dome", "t.top.eave", "t.bottom.eave", "t.wall.eave"]) assert.ok(ids.has(id), `${id} in ${[...ids]}`);
+  // The tree shows how the sheet was built: the union over its surfaces, the cut over its surface and tool.
+  assert.deepEqual(joined.surfaces.map((f) => [f.name, f.op, f.from]), [["surface1", "union", [1, 2]], ["surface2", "cut", [3]], ["eave", "multiSection", undefined], ["dome", "railRevolveSurface", undefined]]);
+  assert.deepEqual(joined.surfaces[1]!.tools, [ring.id]);
 
   const fails = (s: Parameters<typeof thicken>[0], message: RegExp) =>
     assert.rejects(facesOf(thicken(s, -2)), (e: CadError) => e.code === "BAD_SURFACE" && message.test(e.message));

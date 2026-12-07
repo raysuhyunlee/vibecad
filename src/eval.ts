@@ -44,6 +44,8 @@ export interface SketchInfo {
   src: Src;
   /** Its curves, by index in the part's mesh `sketches`. */
   at: number;
+  /** Where a flat sketch lies in the part's frame: its point (x, y) is at + x * x + y * y. */
+  frame?: { at: Vec3; x: Vec3; y: Vec3 };
 }
 /** A surface of a part: shown as a sheet when the part gives it, else only used by its features. */
 export interface SurfaceInfo {
@@ -59,6 +61,10 @@ export interface SurfaceInfo {
   /** Flat knots along u and v; uniform and clamped without them. */
   knots?: [number[], number[]];
   shown: boolean;
+  /** For a cut or union, the surfaces it is made from, by index in the part's `surfaces`. */
+  from?: number[];
+  /** For a cut, the ids of its tool solids' steps. */
+  tools?: number[];
   /** Per point, whether the app can move it: its numbers are written as numbers in the call. */
   editable?: boolean[][];
 }
@@ -857,7 +863,7 @@ class Evaluator {
   }
 
   /** The sketches and spines a feature or surface is made from, as polylines in the part's frame. */
-  sketchesOf(of: Solid | Surface): Array<{ name: string; src: Src; curves: number[][] }> {
+  sketchesOf(of: Solid | Surface): Array<{ name: string; src: Src; curves: number[][]; frame?: SketchInfo["frame"] }> {
     const k = this.k, a = (of instanceof Solid ? of.args : of) as any;
     const where: Where = of instanceof Solid ? of : { op: "surface", src: of.src };
     const lines = (edges: ShapeHandle[], place: (p: Vec3) => Vec3, least = 1) =>
@@ -866,8 +872,13 @@ class Evaluator {
       const m = p && frame(p.at, p.z, p.x);
       return (q: Vec3) => (m ? apply(m, q) : q);
     };
+    /** The frame of a placement that keeps lines straight. */
+    const flat = (place: (q: Vec3) => Vec3) => {
+      const at = place([0, 0, 0]), d = (q: Vec3) => place(q).map((v, i) => round(v - at[i]!)) as Vec3;
+      return { at: at.map(round) as Vec3, x: d([1, 0, 0]), y: d([0, 1, 0]) };
+    };
     const sketch = (name: string, p: Profile | OpenProfile, place: (q: Vec3) => Vec3, least?: number) => ({
-      name, src: sketchSrc(p) ?? of.src,
+      name, src: sketchSrc(p) ?? of.src, ...(least === undefined && { frame: flat(place) }),
       curves: lines("curve" in p ? this.segmentEdges({ segments: p.curve })
         : p.region ? p.region.loops.flatMap(({ profile: l }) => k.getSubShapes(k.outerWire(this.loopFace(where, l, this.segmentEdges(l))), "edge"))
         : k.getSubShapes(k.outerWire(this.face(where, p, this.segmentEdges(p))), "edge"), place, least),
@@ -3233,11 +3244,16 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
   // The part's own surfaces, then those its features use, each once.
   const found = new Map<Surface, string | undefined>(Object.entries(inst.surfaces ?? {}).map(([name, f]) => [f, name]));
   for (const n of visit) if (n.args.surface instanceof Surface && !found.has(n.args.surface)) found.set(n.args.surface, undefined);
+  // Then those a cut or union is made from, so the tree can show how a sheet was built.
+  for (const f of found.keys()) {
+    if (!(f instanceof SurfaceOp)) continue;
+    for (const g of [f.base, ...f.with]) if (g instanceof Surface && !found.has(g)) found.set(g, undefined);
+  }
   let unnamed = 0;
   const sheets: SheetMesh[] = [];
   const sketches: number[][][] = [];
   const sketchInfo = (of: Solid | Surface): { sketches?: SketchInfo[] } => {
-    const made = ev.sketchesOf(of).map(({ name, src, curves }) => ({ name, src, at: sketches.push(curves) - 1 }));
+    const made = ev.sketchesOf(of).map(({ name, src, curves, frame }) => ({ name, src, at: sketches.push(curves) - 1, ...(frame && { frame }) }));
     return made.length ? { sketches: made } : {};
   };
   const surfaceList = [...found.keys()];
@@ -3250,6 +3266,10 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
       name: f.name ?? key ?? `surface${++unnamed}`,
       op: f instanceof SurfaceOp ? f.op : f instanceof RailRevolveSurface ? "railRevolveSurface" as const : f instanceof MultiSection ? "multiSection" as const : "surface" as const,
       src: f.src, shown: key !== undefined, ...sketchInfo(f),
+      ...(f instanceof SurfaceOp && {
+        from: [f.base, ...f.with].filter((g) => g instanceof Surface).map((g) => surfaceList.indexOf(g as Surface)),
+        ...(f.op === "cut" && { tools: f.with.filter((g) => g instanceof Solid).map((g) => (g as Solid).id) }),
+      }),
     };
     if (f instanceof RailRevolveSurface || f instanceof SurfaceOp) {
       const sheet = ev.surfaceShape(f), { positions, normals, indices } = toMesh(k, sheet, "", () => -1);

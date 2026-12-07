@@ -10,6 +10,7 @@ import { saveAgent, saveModel } from "./config.ts";
 import type { FaceInfo, Model } from "./eval.ts";
 import { buildDir, ensureDir, isFresh } from "./fs.ts";
 import { STEP_FILE } from "./lang.ts";
+import { applyEdits, callsAt } from "./calls.ts";
 import { movePoint } from "./net.ts";
 import { loadVoice, transcribe, voiceReady } from "./voice.ts";
 
@@ -646,6 +647,30 @@ export async function serve(o: {
         writeFileSync(`${PHOTOS}/${name}.jpg`, Buffer.from(b.image.slice(23), "base64"));
         writeFileSync(photoJson(name), JSON.stringify({ image: `${name}.jpg`, size, entry, dims: [] } satisfies Photo, null, 2) + "\n");
         return json(res, { name });
+      }
+      if (path === "/source/calls") {
+        // A call's arguments as text, and with chain the methods called on it, for the app to show and edit.
+        const b = JSON.parse(await readBody(req));
+        const target = projectFile(b.file, (p) => p.endsWith(".ts"));
+        if (!target) return json(res, { error: "That source file is not in the project." }, 404);
+        try {
+          return json(res, { calls: callsAt(readFileSync(target, "utf8"), Number(b.line), Number(b.col), !!b.chain) });
+        } catch (e) {
+          return json(res, { error: e instanceof Error ? e.message : String(e) }, 409);
+        }
+      }
+      if (path === "/source/edit") {
+        // Rewrites spans of the source read by /source/calls; the save rebuilds as any edit does.
+        const b = JSON.parse(await readBody(req));
+        const target = projectFile(b.file, (p) => p.endsWith(".ts"));
+        if (!target) return json(res, { error: "That source file is not in the project." }, 404);
+        const edits = Array.isArray(b.edits) ? b.edits.map((e: any) => ({ start: Number(e.start), end: Number(e.end), old: String(e.old), text: String(e.text) })) : [];
+        try {
+          writeFileSync(target, applyEdits(readFileSync(target, "utf8"), edits));
+        } catch (e) {
+          return json(res, { error: e instanceof Error ? e.message : String(e) }, 409);
+        }
+        return json(res, { ok: true });
       }
       if (path === "/surface/point") {
         // The app moves one control point by rewriting its numbers in the source; the save rebuilds as any edit does.

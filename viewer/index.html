@@ -116,6 +116,17 @@
         <button id="photo-send" type="button" class="button primary" hidden>Update model</button>
       </div>
       <div id="tip" hidden></div>
+      <section id="profile-edit" class="calls-panel" aria-label="Profile editor" hidden>
+        <header>
+          <span class="name" id="profile-edit-title"></span>
+          <button id="profile-edit-close" type="button" class="icon" aria-label="Close" title="Close (Esc)"><svg><use href="#i-x"/></svg></button>
+        </header>
+        <div id="profile-edit-body" class="calls"></div>
+        <footer>
+          <div id="profile-edit-error" class="calls-error" role="alert" hidden></div>
+          <button id="profile-edit-apply" type="button" class="button primary">Apply</button>
+        </footer>
+      </section>
       <div id="banner" role="alert" hidden></div>
       <div id="empty">
         <button id="open-first" class="button primary"><svg><use href="#i-folder"/></svg>Open project</button>
@@ -172,6 +183,17 @@
     <footer>
       <div id="picker-error" role="alert" hidden></div>
       <button id="picker-open" type="button" class="button primary">Open</button>
+    </footer>
+  </dialog>
+  <dialog id="call-edit" class="sheet calls-panel" aria-label="Edit feature">
+    <header>
+      <span class="name" id="call-edit-title"></span>
+      <button id="call-edit-close" type="button" class="icon" aria-label="Close" title="Close"><svg><use href="#i-x"/></svg></button>
+    </header>
+    <div id="call-edit-body" class="calls"></div>
+    <footer>
+      <div id="call-edit-error" class="calls-error" role="alert" hidden></div>
+      <button id="call-edit-apply" type="button" class="button primary">Apply</button>
     </footer>
   </dialog>
   <dialog id="history" class="sheet" aria-label="Past sessions">
