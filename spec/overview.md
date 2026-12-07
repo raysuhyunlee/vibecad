@@ -262,7 +262,7 @@
 - each row starts with an icon of its kind: assembly, part, body, or the feature's op; a sub-assembly or a placed part also shows its type, and hovering one tints all its parts
 - selecting a part row tints it in the view; hovering it tints it lighter; the grounded part has a pin icon
 - every feature is a row, named transforms and unnamed ones alike, in build order, named by its feature name
-- a feature folds over what it is made from: its surface, then its sketches; a surface folds over what it is made from: for a cut or union, its surfaces, then a cut's tool features, then its sketches; all start folded
+- a feature folds over what it is made from: a boolean's tool features, its surface, then its sketches; a surface folds over what it is made from: for a cut or union, its surfaces, then a cut's tool features, then its sketches; all start folded
 - a sketch is named by its role, `profile`, `section`, `rail`, `spine` or `guide`, numbered where there are several; a multiSection's curve taken by `onEdge` shows as those edges, with the multiSection's source line; an embossed sketch shows as it lies on its face
 - clicking a sketch, or a surface with no net, shows it over the ghosted model, with the source line that drew it; clicking it again, empty space, or `Esc` goes back, and a rebuild keeps it
 - a sketch shows its control points as accent dots: its curves' ends and a whole spline's poles; control points of nets and profiles are round dots
@@ -303,7 +303,7 @@
 
 ## editing surfaces
 
-- `model.json` lists each part's `surfaces`: those it gives, `shown`, then those its features use, then those a cut or union is made from, each with its name, `op`, sketches and source, and, unless it is a `railRevolveSurface`, its net, degree, weights, and `editable`; a cut or union also lists `from`, its surfaces' indices, and a cut `tools`, its tool steps' ids, per point whether its three numbers are written as numbers in the `surface(...)` call; a surface with no name of its own takes its key in `surfaces`, else `surface<n>`
+- `model.json` lists each part's `surfaces`: those it gives, `shown`, then those its features use, then those a cut or union is made from, each with its name, `op`, sketches and source, and, unless it is a `railRevolveSurface`, its net, degree, weights, and `editable`; a cut or union also lists `from`, its surfaces' indices, and a cut `tools`, its tool steps' ids, listed in the part's `steps` even when no body uses the surface, per point whether its three numbers are written as numbers in the `surface(...)` call; a surface with no name of its own takes its key in `surfaces`, else `surface<n>`
 - the app draws a shown surface as a two-sided sheet, evaluated in `viewer/nurbs.js` the way the kernel builds it; one with no net is drawn from its kernel mesh, in its part's `sheets` in `meshes.json`, with its faces' edges; `render` draws both, untagged
 - a surface is a row under each feature that uses it in the model tree, and under its part when the part gives it; clicking the row, or a sheet, opens its control net, drawn over the model, and shows its source; clicking again or `Esc` closes it
 - a point the app can move is accent, a computed one grey; a point moves only in a part file's own view, not in an assembly

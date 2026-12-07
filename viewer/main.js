@@ -1699,7 +1699,10 @@ function featureRows(p, s, depth, at = s.id) {
   b.ondblclick = () => editCall(s.src, s.name);
   kindIcon(b, opIcon(s.op), s.op);
   indent(b, depth);
+  const byId = new Map(p.steps.map((x) => [x.id, x]));
+  const tools = BOOLEANS.has(s.op) ? s.inputs.slice(1).filter((t) => byId.has(t)) : [];
   return foldRows(b, peekId(path, s), [
+    ...tools.map((t) => () => featureRows(p, byId.get(t), depth + 1)),
     ...(s.surface === undefined ? [] : [() => surfaceRows(p, p.surfaces[s.surface], depth + 1, at)]),
     ...sketchRows(path, s, depth + 1, at),
   ]);
@@ -1718,7 +1721,7 @@ function surfaceRows(p, s, depth, at) {
   const byId = new Map(p.steps.map((x) => [x.id, x]));
   return foldRows(b, id, [
     ...(s.from ?? []).map((i) => () => surfaceRows(p, p.surfaces[i], depth + 1, at)),
-    ...(s.tools ?? []).map((t) => () => featureRows(p, byId.get(t), depth + 1, at)),
+    ...(s.tools ?? []).filter((t) => byId.has(t)).map((t) => () => featureRows(p, byId.get(t), depth + 1, at)),
     ...sketchRows(p.path, s, depth + 1, at),
   ]);
 }

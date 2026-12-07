@@ -3269,6 +3269,8 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
     if (!(f instanceof SurfaceOp)) continue;
     for (const g of [f.base, ...f.with]) if (g instanceof Surface && !found.has(g)) found.set(g, undefined);
   }
+  // A cut's tools are steps too, even when no body uses the surface.
+  for (const f of found.keys()) if (f instanceof SurfaceOp && f.op === "cut") for (const g of f.with) if (g instanceof Solid) walk(g);
   let unnamed = 0;
   const sheets: SheetMesh[] = [];
   const sketches: number[][][] = [], sketchPoints: number[][] = [];

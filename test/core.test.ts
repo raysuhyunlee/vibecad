@@ -891,6 +891,12 @@ test("each feature lists the sketches and surface it is made from, placed in the
   const taken = await build(part("S", () => ({ surfaces: { sheet } }))());
   const names = taken.model.parts[0]!.surfaces[0]!.sketches!.map((x) => x.name);
   assert.deepEqual(names, ["section 1", "section 2"]);
+  // A shown cut surface's tools are steps, though no body uses them.
+  const flat = multiSection([spine([-20, 0, 0]).line([20, 0, 0]), spine([-20, 20, 0]).line([20, 20, 0])]);
+  const trimmed = flat.cut(box(5, 5, 5).translate(0, 10, 0));
+  const shown = (await build(part("T", () => ({ surfaces: { trimmed } }))())).model.parts[0]!;
+  const ids = new Set(shown.steps.map((x) => x.id));
+  assert.ok(shown.surfaces[0]!.tools!.length && shown.surfaces[0]!.tools!.every((t) => ids.has(t)));
 });
 
 test("scale stretches along each axis and keeps face names", async () => {
