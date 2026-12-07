@@ -884,6 +884,14 @@ test("trim by a surface keeps a piece of each, and fillet rounds the seam so the
   assert.throws(() => dome.trim(eave, { keep: [0, 0, 15] }), /a point on each/);
 });
 
+test("a surface mirrors, keeping its faces' names, so half a symmetric sheet can be built and joined to its reflection", async () => {
+  // Level where it meets the plane, so the two halves join smoothly and their walls there lie in it.
+  const half = surface([[[0, 0, 0], [0, 10, 0]], [[5, 0, 0], [5, 10, 0]], [[10, 0, 3], [10, 10, 3]]]).named("h");
+  const joined = await facesOf(thicken(half.union(half.mirror("x")), -1).named("t"));
+  closeTo(joined.volume, 2 * (await facesOf(thicken(half, -1))).volume, 1e-3);
+  assert.ok(joined.faces.filter((f) => f.name === "t.top.h").length === 2);
+});
+
 test("each feature lists the sketches and surface it is made from, placed in the part", async () => {
   const sketches = async (f: () => ReturnType<typeof box>) => {
     const out = await build(part("P", f)());

@@ -841,6 +841,10 @@ export abstract class Surface {
     if (!(Number.isFinite(r) && r > 0)) throw new Error(`fillet: radius must be a positive number, got ${r}`);
     return new SurfaceOp("fillet", this, [], callerSrc(), undefined, undefined, { edges, r });
   }
+  /** The surface reflected in the plane through point square to normal. Its faces and edges keep their names. */
+  mirror(normal: Axis | Vec3, point: Vec3 = [0, 0, 0]): SurfaceOp {
+    return new SurfaceOp("mirror", this, [], callerSrc(), undefined, undefined, undefined, { normal: toVec(normal), point });
+  }
   /** Surfaces that meet edge to edge, sewn into one sheet whose normal agrees with this one's. */
   union(...others: Array<Surface | Surface[]>): SurfaceOp {
     if (!others.flat().length) throw new Error("union: needs at least one other surface");
@@ -849,23 +853,29 @@ export abstract class Surface {
 }
 /** A surface trimmed by solids, curves or another surface, filleted, or sewn to other surfaces. Resolved when the model builds. */
 export class SurfaceOp extends Surface {
-  readonly op: "cut" | "trim" | "union" | "fillet";
+  readonly op: "cut" | "trim" | "union" | "fillet" | "mirror";
   readonly base: Surface;
   readonly with: Array<Solid | Surface>;
   /** A trim's curves, by the name of the edges they make, none when it trims by a surface, and the points whose pieces it keeps. */
   readonly trimBy?: { curves: Record<string, Spine>; keep: Vec3[] };
   /** A fillet's edges and radius. */
   readonly filletBy?: { edges: EdgeSel; r: number };
-  constructor(op: SurfaceOp["op"], base: Surface, others: Array<Solid | Surface>, src: Src, name?: string, trimBy?: SurfaceOp["trimBy"], filletBy?: SurfaceOp["filletBy"]) {
+  /** A mirror's plane. */
+  readonly mirrorIn?: { normal: Vec3; point: Vec3 };
+  constructor(
+    op: SurfaceOp["op"], base: Surface, others: Array<Solid | Surface>, src: Src, name?: string, trimBy?: SurfaceOp["trimBy"],
+    filletBy?: SurfaceOp["filletBy"], mirrorIn?: SurfaceOp["mirrorIn"],
+  ) {
     super(src, name);
     this.op = op;
     this.base = base;
     this.with = others;
     if (trimBy) this.trimBy = trimBy;
     if (filletBy) this.filletBy = filletBy;
+    if (mirrorIn) this.mirrorIn = mirrorIn;
   }
   named(name: string): SurfaceOp {
-    return new SurfaceOp(this.op, this.base, this.with, this.src, name, this.trimBy, this.filletBy);
+    return new SurfaceOp(this.op, this.base, this.with, this.src, name, this.trimBy, this.filletBy, this.mirrorIn);
   }
   override get inputs(): Solid[] {
     return [...new Set([this.base, ...this.with].flatMap((x) => (x instanceof Solid ? [x] : x.inputs)))];
@@ -875,6 +885,7 @@ export class SurfaceOp extends Surface {
       op: this.op, base: this.base, name: this.base.name, with: this.with.map((x) => (x instanceof Solid ? x : { surface: x, name: x.name })),
       ...(this.trimBy && { trimBy: this.trimBy }),
       ...(this.filletBy && { filletBy: this.filletBy }),
+      ...(this.mirrorIn && { mirrorIn: this.mirrorIn }),
     };
   }
 }

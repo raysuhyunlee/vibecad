@@ -51,7 +51,7 @@ export interface SketchInfo {
 export interface SurfaceInfo {
   name: string;
   /** The function that made it. */
-  op: "surface" | "multiSection" | "railRevolveSurface" | "cut" | "trim" | "union" | "fillet";
+  op: "surface" | "multiSection" | "railRevolveSurface" | "cut" | "trim" | "union" | "fillet" | "mirror";
   sketches?: SketchInfo[];
   src: Src;
   /** Absent, with degree and editable, for a surface of several faces; it has a mesh in its part's `sheets`. */
@@ -1444,6 +1444,17 @@ class Evaluator {
     }
     if (s.op === "trim") return this.trim(s, base, rimsIn(base));
     if (s.op === "fillet") return this.filletSheet(s, base, rimsIn(base));
+    if (s.op === "mirror") {
+      // A transform keeps the order of a shape's faces and edges, so each takes the name of the one it came from.
+      const { normal, point } = s.mirrorIn!, shape = k.mirror(base.shape, vec(point), vec(normal));
+      const pair = (kind: "face" | "edge") => {
+        const from = k.getSubShapes(base.shape, kind), to = k.getSubShapes(shape, kind);
+        return to.map((x, i) => [this.hash(x), this.hash(from[i]!)] as const);
+      };
+      const tags = new Map(pair("face").map(([h, was]) => [h, base.tags.get(was)!]));
+      const rims = new Map(pair("edge").flatMap(([h, was]) => (base.rims.has(was) ? [[h, base.rims.get(was)!] as const] : [])));
+      return { shape, tags, rims };
+    }
     if (s.op === "cut") {
       const tools = s.with.map((t) => this.eval(t as Solid));
       const ev = k.booleanOp(BooleanOp.Cut, [base.shape], tools.map((t) => t.shape), { inputFaceHashes: [...base.tags.keys()], hashUpperBound: HASH_BOUND });
@@ -2436,7 +2447,10 @@ class Evaluator {
       );
     }
     // It can also lose an input of a union whose faces nearly meet.
-    if (op === "union") {
+    // An exact volume of spline solids takes seconds, so it is measured only when an input left no face in the result;
+    // a body the kernel lost leaves none.
+    const left = new Set(r.tags.values());
+    if (op === "union" && inputs.some((i) => ![...i.tags.values()].some((t) => left.has(t)))) {
       const most = Math.max(...inputs.map((i) => k.getVolume(i.shape)));
       if (k.getVolume(ev.result) < (1 - 1e-6) * most) {
         throw new CadError("BAD_SHAPE", `union "${n.name}" came out smaller than one of its inputs`, n.src,
