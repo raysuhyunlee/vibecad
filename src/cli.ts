@@ -264,7 +264,7 @@ function encodeMesh(m: MeshData) {
   return {
     path: m.path, faceGroups: m.faceGroups,
     positions: encode(m.positions), normals: encode(m.normals), indices: encode(m.indices),
-    faceGeom: m.faceGeom, edges: m.edges, sketches: m.sketches,
+    faceGeom: m.faceGeom, edges: m.edges, sketches: m.sketches, sketchPoints: m.sketchPoints,
     sheets: m.sheets?.map((s) => ({ ...s, positions: encode(s.positions), normals: encode(s.normals), indices: encode(s.indices) })),
   };
 }
@@ -280,7 +280,7 @@ function decodeMesh(m: EncodedMesh): MeshData {
     path: m.path, faceGroups: m.faceGroups, ...arrays(m),
     faceGeom: m.faceGeom, edges: m.edges,
     ...(m.sheets && { sheets: m.sheets.map((s) => ({ ...s, ...arrays(s) })) }),
-    ...(m.sketches && { sketches: m.sketches }),
+    ...(m.sketches && { sketches: m.sketches, sketchPoints: m.sketchPoints }),
   };
 }
 

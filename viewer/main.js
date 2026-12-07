@@ -58,7 +58,19 @@ const sheetMaterial = new THREE.MeshStandardMaterial({
 const sheetPreviewMaterial = new THREE.MeshBasicMaterial({ color: accent, transparent: true, opacity: 0.3, depthWrite: false, side: THREE.DoubleSide });
 const sketchMaterial = new LineMaterial({ color: accent, linewidth: EDGE_HIGHLIGHT_PX, depthTest: false, transparent: true });
 const netLineMaterial = new THREE.LineBasicMaterial({ color: accent, transparent: true, opacity: 0.7, depthTest: false });
-const netPointMaterial = new THREE.PointsMaterial({ size: 10, sizeAttenuation: false, vertexColors: true, depthTest: false, transparent: true });
+// Control points draw as round dots: a disc texture cut out of the square sprite.
+const dotTexture = (() => {
+  const c = document.createElement("canvas");
+  c.width = c.height = 64;
+  const g = c.getContext("2d");
+  g.fillStyle = "#fff";
+  g.beginPath();
+  g.arc(32, 32, 30, 0, Math.PI * 2);
+  g.fill();
+  return new THREE.CanvasTexture(c);
+})();
+const netPointMaterial = new THREE.PointsMaterial({ size: 10, sizeAttenuation: false, vertexColors: true, depthTest: false, transparent: true, map: dotTexture, alphaTest: 0.5 });
+const sketchPointMaterial = new THREE.PointsMaterial({ color: accent, size: 10, sizeAttenuation: false, depthTest: false, transparent: true, map: dotTexture, alphaTest: 0.5 });
 const NET_PX = 10; // how near the pointer a control point must be to grab it
 const flashMaterial = new THREE.MeshBasicMaterial({ color: accent, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide });
 
@@ -102,6 +114,8 @@ let net = null; // the open control net: { key, path, surface, points, editable,
 let netKey = null; // which surface's net is open, kept across rebuilds
 let peek = null; // the sketch, or surface with no net, on show: { key, object }
 let peekKey = null; // which one it is, kept across rebuilds
+let contextAt = null; // { path, id }: the feature the shown sketch or surface lies under, whose mesh ghosts behind it
+let contextObject = null;
 let dragging = null; // { i, j, plane, before, moved }
 const netUndo = []; // { src, i, j, point }: moves of control points, newest last
 
@@ -158,7 +172,7 @@ async function loadModel() {
     const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 28), edgeMaterial);
     const part = {
       info, mesh, edges, geometry, groups: m.faceGroups, matrix: new THREE.Matrix4(),
-      faceGeom: m.faceGeom ?? [], edgeGeom: m.edges ?? [], sheets: m.sheets ?? [], sketches: m.sketches ?? [],
+      faceGeom: m.faceGeom ?? [], edgeGeom: m.edges ?? [], sheets: m.sheets ?? [], sketches: m.sketches ?? [], sketchPoints: m.sketchPoints ?? [],
     };
     bindPose(mesh, part.matrix);
     bindPose(edges, part.matrix);
@@ -177,6 +191,7 @@ async function loadModel() {
   }
   dragging = null;
   net = null;
+  contextObject = null; // it went with the world
   openNet(netKey);
   peek = null;
   setPeek(peekKey);
@@ -572,6 +587,7 @@ function openNet(key) {
     drawNet();
     break;
   }
+  drawContext();
   renderDesign();
 }
 function closeNetObjects() {
@@ -580,7 +596,8 @@ function closeNetObjects() {
   disposeTree(net.group);
   net = null;
 }
-function toggleNet(path, surface) {
+function toggleNet(path, surface, at) {
+  contextAt = at === undefined ? null : { path, id: at };
   if (!surface.net) return togglePeek(peekId(path, surface), surface.src);
   const key = surfaceKey(surface);
   openNet(netKey === key ? null : key);
@@ -1668,7 +1685,7 @@ function withPlay(b, path, key, ids, label, depth) {
   return el;
 }
 /** A feature over its surface and sketches: clicking shows the part as it was after it, with its source. */
-function featureRows(p, s, depth) {
+function featureRows(p, s, depth, at = s.id) {
   const path = p.path;
   const current = previewStep === s.id && selectedPart === path;
   const b = row(s.name, "", current, () => {
@@ -1683,30 +1700,36 @@ function featureRows(p, s, depth) {
   kindIcon(b, opIcon(s.op), s.op);
   indent(b, depth);
   return foldRows(b, peekId(path, s), [
-    ...(s.surface === undefined ? [] : [() => surfaceRows(p, p.surfaces[s.surface], depth + 1)]),
-    ...sketchRows(path, s, depth + 1),
+    ...(s.surface === undefined ? [] : [() => surfaceRows(p, p.surfaces[s.surface], depth + 1, at)]),
+    ...sketchRows(path, s, depth + 1, at),
   ]);
 }
-/** A surface over its sketches: clicking opens its control net to drag, or shows it alone when it has none. */
-function surfaceRows(p, s, depth) {
+/**
+ * A surface over its sketches: clicking opens its control net to drag, or shows it alone when it has none.
+ * `at` is the top feature it lies under, whose mesh ghosts behind it.
+ */
+function surfaceRows(p, s, depth, at) {
   const id = peekId(p.path, s);
-  const b = row(s.name, "", s.net ? netKey === surfaceKey(s) : peekKey === id, () => toggleNet(p.path, s));
+  const b = row(s.name, "", s.net ? netKey === surfaceKey(s) : peekKey === id, () => toggleNet(p.path, s, at));
   b.title = s.net ? `${s.op}: click to show its control net, double-click to edit` : `${s.op}: double-click to edit`;
   b.ondblclick = () => editCall(s.src, s.name);
   kindIcon(b, s.op === "surface" ? "i-surface" : opIcon(s.op), s.op);
   indent(b, depth);
   const byId = new Map(p.steps.map((x) => [x.id, x]));
   return foldRows(b, id, [
-    ...(s.from ?? []).map((i) => () => surfaceRows(p, p.surfaces[i], depth + 1)),
-    ...(s.tools ?? []).map((t) => () => featureRows(p, byId.get(t), depth + 1)),
-    ...sketchRows(p.path, s, depth + 1),
+    ...(s.from ?? []).map((i) => () => surfaceRows(p, p.surfaces[i], depth + 1, at)),
+    ...(s.tools ?? []).map((t) => () => featureRows(p, byId.get(t), depth + 1, at)),
+    ...sketchRows(p.path, s, depth + 1, at),
   ]);
 }
 /** A row for each sketch or spine of a feature or surface: clicking shows it with the rest ghosted, and its source. */
-function sketchRows(path, owner, depth) {
+function sketchRows(path, owner, depth, at) {
   return (owner.sketches ?? []).map((s) => () => {
     const id = peekId(path, owner, s);
-    const b = row(s.name, "", peekKey === id, () => togglePeek(id, s.src));
+    const b = row(s.name, "", peekKey === id, () => {
+      contextAt = at === undefined ? null : { path, id: at };
+      togglePeek(id, s.src);
+    });
     b.title = "Sketch: double-click to edit";
     b.ondblclick = () => openProfileEditor(path, owner, s);
     kindIcon(b, "i-sketch", "Sketch");
@@ -1785,6 +1808,23 @@ function setPeek(key) {
       break;
     }
   }
+  drawContext();
+}
+/** Ghosts the part as it was at the feature the shown sketch or surface lies under, in place of the whole part. */
+function drawContext() {
+  if (contextObject) {
+    world.remove(contextObject);
+    contextObject.geometry.dispose();
+    contextObject = null;
+  }
+  const at = (peek || net) && contextAt;
+  const data = at && stepMeshes[at.path]?.[at.id];
+  if (data) {
+    contextObject = new THREE.Mesh(geometryOf(data), ghostMaterial);
+    contextObject.userData.path = at.path;
+    bindPose(contextObject, parts.get(at.path).matrix);
+    world.add(contextObject);
+  }
   paintParts();
 }
 function peekObject(path, part, key) {
@@ -1801,6 +1841,14 @@ function peekObject(path, part, key) {
       const line = new Line2(g, sketchMaterial);
       line.renderOrder = 5;
       group.add(line);
+    }
+    const at = part.sketchPoints[sketch.at];
+    if (at?.length) {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute("position", new THREE.Float32BufferAttribute(at, 3));
+      const dots = new THREE.Points(g, sketchPointMaterial);
+      dots.renderOrder = 6;
+      group.add(dots);
     }
     return group;
   }
@@ -1979,7 +2027,7 @@ function paintParts() {
   const previewing = previewStep !== null || peek !== null;
   for (const [path, p] of parts) {
     p.edges.visible = !previewing;
-    p.mesh.visible = previewStep === null || path !== selectedPart;
+    p.mesh.visible = (previewStep === null || path !== selectedPart) && contextObject?.userData.path !== path;
     p.mesh.material = previewing ? ghostMaterial
       : path === selectedPart ? selectedMaterial
       : hoveredPart !== null && (path === hoveredPart || path.startsWith(`${hoveredPart}/`)) ? hoverPartMaterial

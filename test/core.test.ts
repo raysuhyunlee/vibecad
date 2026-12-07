@@ -882,6 +882,15 @@ test("each feature lists the sketches and surface it is made from, placed in the
   const made = await sketches(() => extrude(drawn, 2));
   assert.equal(made.p.steps.at(-1)!.sketches![0]!.src.line, here + 1);
   assert.equal(made.p.steps.at(-1)!.src.line, here + 2);
+  // Control points: a rect's four corners, once each.
+  const rectOut = await build(part("P", () => extrude(rect(4, 2), 5))());
+  assert.equal(rectOut.meshes[0]!.sketchPoints![rectOut.model.parts[0]!.steps.at(-1)!.sketches![0]!.at]!.length, 12);
+  // A multiSection's section taken by onEdge shows as those edges.
+  const b = box(10, 10, 10).named("b");
+  const sheet = multiSection([onEdge(b, edges.between("b.front", "b.top")), spine([0, 0, 20]).line([10, 0, 20])]);
+  const taken = await build(part("S", () => ({ surfaces: { sheet } }))());
+  const names = taken.model.parts[0]!.surfaces[0]!.sketches!.map((x) => x.name);
+  assert.deepEqual(names, ["section 1", "section 2"]);
 });
 
 test("scale stretches along each axis and keeps face names", async () => {

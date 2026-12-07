@@ -168,6 +168,8 @@ export interface MeshData {
   sheets?: SheetMesh[];
   /** Each sketch as polylines, one per curve. */
   sketches?: number[][][];
+  /** Each sketch's control points, flat: its curves' ends and a spline's poles. */
+  sketchPoints?: number[][];
 }
 export interface SheetMesh {
   /** The surface's index in its part's `surfaces`. */
@@ -862,12 +864,14 @@ class Evaluator {
     return { at: tuple(k.curvePointAtParam(first, start)), z: norm(tuple(k.curveTangent(first, start))), ...(x && { x }) };
   }
 
-  /** The sketches and spines a feature or surface is made from, as polylines in the part's frame. */
-  sketchesOf(of: Solid | Surface): Array<{ name: string; src: Src; curves: number[][]; frame?: SketchInfo["frame"] }> {
+  /** The sketches and spines a feature or surface is made from, as polylines and control points in the part's frame. */
+  sketchesOf(of: Solid | Surface): Array<{ name: string; src: Src; curves: number[][]; points: number[]; frame?: SketchInfo["frame"] }> {
     const k = this.k, a = (of instanceof Solid ? of.args : of) as any;
-    const where: Where = of instanceof Solid ? of : { op: "surface", src: of.src };
-    const lines = (edges: ShapeHandle[], place: (p: Vec3) => Vec3, least = 1) =>
-      edges.map((e) => polyline(k, e, Math.max(least, smoothSteps(k, e))).flatMap((p) => place(p).map(round)));
+    const where: Where = of instanceof Solid ? of : { op: of instanceof MultiSection ? "multiSection" : "surface", src: of.src };
+    const lines = (edges: ShapeHandle[], place: (p: Vec3) => Vec3, least = 1) => ({
+      curves: edges.map((e) => polyline(k, e, Math.max(least, smoothSteps(k, e))).flatMap((p) => place(p).map(round))),
+      points: controlPoints(k, edges).flatMap((p) => place(p).map(round)),
+    });
     const on = (p: Plane | undefined) => {
       const m = p && frame(p.at, p.z, p.x);
       return (q: Vec3) => (m ? apply(m, q) : q);
@@ -879,17 +883,18 @@ class Evaluator {
     };
     const sketch = (name: string, p: Profile | OpenProfile, place: (q: Vec3) => Vec3, least?: number) => ({
       name, src: sketchSrc(p) ?? of.src, ...(least === undefined && { frame: flat(place) }),
-      curves: lines("curve" in p ? this.segmentEdges({ segments: p.curve })
+      ...lines("curve" in p ? this.segmentEdges({ segments: p.curve })
         : p.region ? p.region.loops.flatMap(({ profile: l }) => k.getSubShapes(k.outerWire(this.loopFace(where, l, this.segmentEdges(l))), "edge"))
         : k.getSubShapes(k.outerWire(this.face(where, p, this.segmentEdges(p))), "edge"), place, least),
     });
     const spine = (name: string, s: Spine | Helix) => ({
-      name, src: sketchSrc(s) ?? of.src, curves: lines(k.getSubShapes(this.spineWire(s), "edge"), (q) => q),
+      name, src: sketchSrc(s) ?? of.src, ...lines(k.getSubShapes(this.spineWire(s), "edge"), (q) => q),
     });
     if (of instanceof MultiSection) {
-      // A section or guide taken from a solid's edges is not a sketch.
+      // A curve taken from edges shows as those edges, drawn by the multiSection's own line.
+      const taken = (name: string, ref: EdgeRef) => ({ name, src: of.src, ...lines(this.chains(where, ref).flatMap((c) => c.edges), (q) => q) });
       const all = (role: string, from: Array<Spine | EdgeRef>) =>
-        from.flatMap((c, i) => (c instanceof Spine ? [spine(`${role} ${i + 1}`, c)] : []));
+        from.map((c, i) => (c instanceof Spine ? spine(`${role} ${i + 1}`, c) : taken(`${role} ${i + 1}`, c)));
       return [...all("section", of.sections), ...all("guide", of.guides)];
     }
     if (of instanceof RailRevolveSurface || of instanceof Solid && of.op === "railRevolve") {
@@ -3100,6 +3105,7 @@ function placeMesh(m: MeshData, mat: Mat, path: string): MeshData {
       })),
     }),
     ...(m.sketches && { sketches: m.sketches.map((s) => s.map((c) => [...move(new Float32Array(c), 1)].map(round))) }),
+    ...(m.sketchPoints && { sketchPoints: m.sketchPoints.map((s) => [...move(new Float32Array(s), 1)].map(round)) }),
   };
 }
 
@@ -3119,6 +3125,20 @@ function faceGeomOf(k: OcctKernel, f: ShapeHandle): FaceGeom {
 function smoothSteps(k: OcctKernel, e: ShapeHandle): number {
   const c = k.curveData(e);
   return "bspline" in c && c.bspline ? 8 * (c.bspline.knots.length - 1) : 1;
+}
+/** The control points of a chain of edges: each edge's ends, and a whole spline's poles, without repeats. */
+function controlPoints(k: OcctKernel, edges: ShapeHandle[]): Vec3[] {
+  const out: Vec3[] = [];
+  const add = (p: Vec3) => {
+    if (!out.some((q) => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]) < 1e-6)) out.push(p);
+  };
+  for (const e of edges) {
+    const c = k.curveData(e), b = "bspline" in c ? c.bspline : undefined;
+    const whole = b && Math.abs(b.knots[0]! - c.first) < 1e-9 && Math.abs(b.knots.at(-1)! - c.last) < 1e-9;
+    if (whole) for (let i = 0; i < b.poles.length; i += 3) add([b.poles[i]!, b.poles[i + 1]!, b.poles[i + 2]!]);
+    else for (const t of [c.first, c.last]) add(tuple(k.curvePointAtParam(e, t)));
+  }
+  return out;
 }
 /** Points along an edge, in at least `least` steps. */
 function polyline(k: OcctKernel, e: ShapeHandle, least = 1): Vec3[] {
@@ -3251,9 +3271,12 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
   }
   let unnamed = 0;
   const sheets: SheetMesh[] = [];
-  const sketches: number[][][] = [];
+  const sketches: number[][][] = [], sketchPoints: number[][] = [];
   const sketchInfo = (of: Solid | Surface): { sketches?: SketchInfo[] } => {
-    const made = ev.sketchesOf(of).map(({ name, src, curves, frame }) => ({ name, src, at: sketches.push(curves) - 1, ...(frame && { frame }) }));
+    const made = ev.sketchesOf(of).map(({ name, src, curves, points, frame }) => {
+      sketchPoints.push(points);
+      return { name, src, at: sketches.push(curves) - 1, ...(frame && { frame }) };
+    });
     return made.length ? { sketches: made } : {};
   };
   const surfaceList = [...found.keys()];
@@ -3293,7 +3316,7 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
       faceGeom: ev.faces(shape).map((f) => faceGeomOf(k, f)),
       edges: edgesOf(k, shape),
       ...(sheets.length && { sheets }),
-      ...(sketches.length && { sketches }),
+      ...(sketches.length && { sketches, sketchPoints }),
     },
     ...(withSteps && { steps: stepMeshes }),
     shape,
