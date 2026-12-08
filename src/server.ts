@@ -42,7 +42,8 @@ interface Tab {
 interface Ref {
   n: number;
   part: string;
-  face: string;
+  face?: string;
+  cut?: boolean; // on the section's cap, not on a face
   point?: number[];
 }
 interface Feedback {
@@ -50,6 +51,7 @@ interface Feedback {
   entry?: string;
   refs: string[];
   pose?: string;
+  section?: string;
   screenshot?: string;
   photo?: string; // the reference image's block of the prompt
 }
@@ -432,6 +434,7 @@ export async function serve(o: {
     const face: FaceInfo | undefined = part?.faces.find((f) => f.id === r.face);
     const src = face ? `${face.src.file}:${face.src.line}` : "unknown";
     const point = r.point ? ` point=[${r.point.map((v) => v.toFixed(2)).join(",")}]` : "";
+    if (r.cut) return `[${r.n}] part=${r.part} (${part?.type ?? "?"}) inside the part, on the section plane${point}`;
     return `[${r.n}] part=${r.part} (${part?.type ?? "?"}) face=${r.face} surface=${face?.surface ?? "?"} source=${src}${point}`;
   };
   const prompt = (batch: Feedback[], fresh: boolean) => {
@@ -446,6 +449,7 @@ export async function serve(o: {
     const body = batch.map((f) => {
       const lines = [`Viewing: ${f.entry ?? "no file yet"}`, `Person said: ${JSON.stringify(f.text)}`];
       if (f.photo) lines.push(f.photo);
+      if (f.section) lines.push(f.section);
       if (f.pose) lines.push(`They moved joints in the viewer, without changing the source. Points and the screenshot use this pose: --pose ${f.pose}`);
       if (f.refs.length) lines.push("They pointed at (tokens like [1] in the text refer to these):", ...f.refs);
       if (f.screenshot) lines.push(`Screenshot of what they see: ${f.screenshot}`);
@@ -717,7 +721,7 @@ export async function serve(o: {
         if (photoName) photo = readPhoto(photoName);
         if (!text && !edited.length && !added.length) return json(res, { error: "Feedback needs text" }, 400);
         const refs: Ref[] = (Array.isArray(b.refs) ? b.refs : []).map((r: any) => ({
-          n: Number(r.n), part: String(r.part), face: String(r.face),
+          n: Number(r.n), part: String(r.part), ...(r.cut ? { cut: true } : { face: String(r.face) }),
           ...(Array.isArray(r.point) && { point: r.point.map(Number) }),
         }));
         const id = ++feedbackId;
@@ -733,6 +737,12 @@ export async function serve(o: {
         }
         const pose = Object.entries(b.pose ?? {}).filter(([, v]) => Number.isFinite(v)).map(([j, v]) => `${j}=${v}`);
         if (pose.length) feedback.pose = pose.join(",");
+        const vec = (v: unknown) => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite) ? `[${v.map((x) => Number(x).toFixed(3)).join(",")}]` : null;
+        const [normal, through] = [vec(b.section?.normal), vec(b.section?.point)];
+        if (normal && through) {
+          feedback.section = `They cut the view with a section plane through ${through} with normal ${normal}: the side the normal points to shows, ` +
+            "the other is hidden, and the cut is hatched where the plane is inside a part. Points and the screenshot use this view.";
+        }
         if (typeof b.screenshot === "string" && b.screenshot.startsWith("data:image/png;base64,")) {
           ensureDir(".vibecad/feedback");
           feedback.screenshot = `.vibecad/feedback/${Date.now()}-${id}.png`;

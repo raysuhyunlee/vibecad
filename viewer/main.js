@@ -6,6 +6,7 @@ import { LineMaterial } from "three/addons/lines/LineMaterial.js";
 import { measure } from "./measure.js";
 import { ARROW, layoutDims } from "./dims.js";
 import { sampleSurface } from "./nurbs.js";
+import { chain, cutMesh, insideCut, kindOf } from "./section.js";
 
 const $ = (id) => document.getElementById(id);
 const stage = $("stage"), viewport = $("viewport"), ink = $("ink"), input = $("input");
@@ -15,7 +16,7 @@ const EDGE_PX = 6; // how near the pointer an edge must pass to be picked over a
 const MAX_SHOT = 1400;
 
 // --- Scene ------------------------------------------------------------------
-const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true, stencil: true });
 renderer.setPixelRatio(devicePixelRatio);
 viewport.append(renderer.domElement);
 const scene = new THREE.Scene();
@@ -120,6 +121,11 @@ let contextAt = null; // { path, id }: the feature the shown sketch or surface l
 let contextObject = null;
 let dragging = null; // { i, j, plane, before, moved }
 const netUndo = []; // { src, i, j, point }: moves of control points, newest last
+let section = null; // the tab's section: { name, axis, at, base, flip }, the plane axis . p = at, hiding the side axis points to, or the other when flipped; offsets show from base
+let sectionArmed = false; // the next click on a flat face sets the plane
+const sectionPlane = new THREE.Plane(); // the side where it is >= 0 shows
+let cuts = new Map(); // part path -> { segs, edges: [{ face, kind, length, points }], lines }: where the plane cuts it, in world coordinates
+let cutLift = 0; // how far the cap and its lines sit off the plane, on the shown side, so the plane's clipping keeps them
 
 function decode(b64, Type) {
   const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
@@ -232,6 +238,7 @@ async function drawModel() {
     bindPose(mesh, part.matrix);
     bindPose(edges, part.matrix);
     world.add(mesh, edges);
+    addStencil(part);
     parts.set(m.path, part);
   }
   sheets = [];
@@ -265,7 +272,7 @@ async function drawModel() {
   views.set(file, { world, model, parts, stepMeshes, version: data.version, box });
   // Refs stay on the model through rebuilds when their face still exists.
   for (const r of [...refs]) {
-    if (!r.part) continue;
+    if (!r.part || r.cut) continue;
     if (parts.get(r.part)?.info.faces.some((f) => f.id === r.face)) {
       r.overlay = overlayFor(r.part, r.face, pickedMaterial);
     } else removeRef(r);
@@ -294,7 +301,7 @@ function showView(file) {
 
   if (opened.entry) {
     keptByTab.set(opened.entry, {
-      refs: [...refs], nextRef, draft: input.value, pose,
+      refs: [...refs], nextRef, draft: input.value, pose, section,
       camera: views.has(opened.entry)
         ? { position: camera.position.clone(), target: controls.target.clone(), near: camera.near, far: camera.far }
         : keptByTab.get(opened.entry)?.camera,
@@ -306,6 +313,9 @@ function showView(file) {
   nextRef = kept?.nextRef ?? 1;
   input.value = kept?.draft ?? "";
   pose = kept?.pose ?? {};
+  section = kept?.section ?? null;
+  sectionArmed = false;
+  placePlane();
   stopMotion();
   const view = views.get(file);
   scene.remove(world);
@@ -323,6 +333,7 @@ function showView(file) {
     camera.far = kept.camera.far;
     camera.updateProjectionMatrix();
   }
+  renderSectionBar();
   renderDesign();
   renderRefs();
 }
@@ -1009,7 +1020,7 @@ function showTip(e, text) {
 }
 function pickSheet(e) {
   raycaster.setFromCamera(ndc(e), camera);
-  const hit = raycaster.intersectObjects(sheets.map((s) => s.mesh), false)[0];
+  const hit = shownHit(sheets.map((s) => s.mesh));
   return hit && sheets.find((s) => s.mesh === hit.object);
 }
 
@@ -1021,7 +1032,9 @@ function ndc(e) {
 function pick(e) {
   raycaster.setFromCamera(ndc(e), camera);
   const meshes = [...parts.values()].filter((p) => p.mesh.visible).map((p) => p.mesh);
-  const hit = raycaster.intersectObjects(meshes, false)[0];
+  const hit = shownHit(meshes);
+  const onCap = capHit(raycaster.ray);
+  if (onCap && (!hit || onCap.distance < hit.distance)) return onCap;
   if (!hit) return null;
   const path = hit.object.userData.path;
   const part = parts.get(path);
@@ -1046,24 +1059,37 @@ function pickEdge(e) {
   const mx = e.clientX - r.left, my = e.clientY - r.top;
   const a = new THREE.Vector3(), b = new THREE.Vector3(), sa = new THREE.Vector3(), sb = new THREE.Vector3();
   const near = [];
+  // The point of a polyline of count points, at(k, out) giving each, nearest the pointer, skipping the side the section hides.
+  const nearest = (count, at) => {
+    let best = null;
+    for (let k = 1; k < count; k++) {
+      at(k - 1, a);
+      at(k, b);
+      if (section && sectionPlane.distanceToPoint(a) < -SHOWN_TOL && sectionPlane.distanceToPoint(b) < -SHOWN_TOL) continue;
+      sa.copy(a).project(camera);
+      sb.copy(b).project(camera);
+      if (Math.abs(sa.z) > 1 || Math.abs(sb.z) > 1) continue;
+      const ax = ((sa.x + 1) / 2) * r.width, ay = ((1 - sa.y) / 2) * r.height;
+      const dx = ((sb.x + 1) / 2) * r.width - ax, dy = ((1 - sb.y) / 2) * r.height - ay;
+      const len2 = dx * dx + dy * dy;
+      const t = len2 ? THREE.MathUtils.clamp(((mx - ax) * dx + (my - ay) * dy) / len2, 0, 1) : 0;
+      const d = Math.hypot(ax + t * dx - mx, ay + t * dy - my);
+      if (d <= EDGE_PX && (!best || d < best.d)) best = { d, point: a.clone().lerp(b, t) };
+    }
+    return best;
+  };
   for (const [path, part] of parts) {
     if (!part.mesh.visible) continue;
     part.edgeGeom.forEach((edge, i) => {
-      let best = null;
-      for (let k = 3; k < edge.points.length; k += 3) {
-        a.fromArray(edge.points, k - 3).applyMatrix4(part.matrix);
-        b.fromArray(edge.points, k).applyMatrix4(part.matrix);
-        sa.copy(a).project(camera);
-        sb.copy(b).project(camera);
-        if (Math.abs(sa.z) > 1 || Math.abs(sb.z) > 1) continue;
-        const ax = ((sa.x + 1) / 2) * r.width, ay = ((1 - sa.y) / 2) * r.height;
-        const dx = ((sb.x + 1) / 2) * r.width - ax, dy = ((1 - sb.y) / 2) * r.height - ay;
-        const len2 = dx * dx + dy * dy;
-        const t = len2 ? THREE.MathUtils.clamp(((mx - ax) * dx + (my - ay) * dy) / len2, 0, 1) : 0;
-        const d = Math.hypot(ax + t * dx - mx, ay + t * dy - my);
-        if (d <= EDGE_PX && (!best || d < best.d)) best = { d, point: a.clone().lerp(b, t) };
-      }
+      const best = nearest(edge.points.length / 3, (k, out) => out.fromArray(edge.points, 3 * k).applyMatrix4(part.matrix));
       if (best) near.push({ part: path, edge: i, ...best });
+    });
+  }
+  for (const [path, c] of cuts) {
+    if (!c.lines.visible) continue;
+    c.edges.forEach((edge, i) => {
+      const best = nearest(edge.points.length, (k, out) => out.copy(edge.points[k]));
+      if (best) near.push({ part: path, cut: i, ...best });
     });
   }
   near.sort((x, y) => x.d - y.d);
@@ -1073,8 +1099,8 @@ function pickEdge(e) {
     const dir = c.point.clone().sub(camera.position);
     const dist = dir.length();
     raycaster.set(camera.position, dir.normalize());
-    const first = raycaster.intersectObjects(meshes, false)[0];
-    if (!first || first.distance >= dist - (0.1 + dist * 1e-3)) return { part: c.part, edge: c.edge, point: c.point };
+    const first = Math.min(shownHit(meshes)?.distance ?? Infinity, capHit(raycaster.ray)?.distance ?? Infinity);
+    if (first >= dist - (0.1 + dist * 1e-3)) return c.cut !== undefined ? { part: c.part, cut: c.cut, point: c.point } : { part: c.part, edge: c.edge, point: c.point };
   }
   return null;
 }
@@ -1082,8 +1108,11 @@ function pickEdge(e) {
 function pickAny(e) {
   return pickEdge(e) ?? pick(e);
 }
-const keyOf = (hit) => (hit.edge !== undefined ? `${hit.part}|edge ${hit.edge}` : `${hit.part}|${hit.face.id ?? hit.face}`);
+const keyOf = (hit) => (hit.cap ? `${hit.part}|cap` : hit.cut !== undefined ? `${hit.part}|cut ${hit.cut}`
+  : hit.edge !== undefined ? `${hit.part}|edge ${hit.edge}` : `${hit.part}|${hit.face.id ?? hit.face}`);
 function labelOf(hit) {
+  if (hit.cap) return `${hit.part}/section`;
+  if (hit.cut !== undefined) return `${hit.part}/${parts.get(hit.part).info.faces[cuts.get(hit.part).edges[hit.cut].face].id} section edge`;
   if (hit.edge === undefined) return `${hit.part}/${hit.face.id ?? hit.face}`;
   return `${hit.part}/${parts.get(hit.part).edgeGeom[hit.edge].kind} edge`;
 }
@@ -1098,11 +1127,13 @@ function edgeOverlay(path, i, material) {
   return line;
 }
 function highlight(hit, faceMaterial, edgeMaterial) {
+  if (hit.cap) return null;
+  if (hit.cut !== undefined) return cutOverlay(hit.part, hit.cut, edgeMaterial);
   return hit.edge !== undefined ? edgeOverlay(hit.part, hit.edge, edgeMaterial) : overlayFor(hit.part, hit.face.id ?? hit.face, faceMaterial);
 }
 
 function hover(e) {
-  const hit = e ? (drawMode ? pick(e) : pickAny(e)) : null;
+  const hit = e ? (drawMode || sectionArmed ? pick(e) : pickAny(e)) : null;
   const key = hit ? keyOf(hit) : "";
   const tip = $("tip");
   if (key !== hoverKey) {
@@ -1122,13 +1153,13 @@ function hover(e) {
 // --- Pointing ---------------------------------------------------------------
 function addPin(hit) {
   const r = {
-    n: nextRef++, part: hit.part, face: hit.face.id, point: hit.point.clone(),
+    n: nextRef++, part: hit.part, ...(hit.cap ? { cut: true } : { face: hit.face.id }), point: hit.point.clone(),
     base: hit.point.clone().applyMatrix4(parts.get(hit.part).matrix.clone().invert()),
-    overlay: overlayFor(hit.part, hit.face.id, pickedMaterial),
+    overlay: hit.cap ? null : overlayFor(hit.part, hit.face.id, pickedMaterial),
   };
   refs.push(r);
   insertToken(r.n);
-  showSource(hit.face.src);
+  if (!hit.cap) showSource(hit.face.src);
   renderRefs();
 }
 function removeRef(r) {
@@ -1154,7 +1185,7 @@ function renderRefs() {
     const b = document.createElement("b");
     b.textContent = r.n;
     const span = document.createElement("span");
-    span.textContent = r.stroke ? (r.faces.length ? `${r.faces.length} faces` : "drawing") : `${r.part}/${r.face}`;
+    span.textContent = r.stroke ? (r.faces.length ? `${r.faces.length} faces` : "drawing") : `${r.part}/${r.cut ? "section" : r.face}`;
     chip.append(b, span);
     chip.insertAdjacentHTML("beforeend", '<svg><use href="#i-x"/></svg>');
     chip.onclick = () => removeRef(r);
@@ -1175,6 +1206,10 @@ function renderRefs() {
 // --- Measuring --------------------------------------------------------------
 /** A picked face or edge in world coordinates at the current pose, as measure.js takes it. */
 function entityOf(m) {
+  if (m.cut !== undefined) {
+    const c = cuts.get(m.part).edges[m.cut];
+    return { type: "edge", kind: c.kind, length: c.length, points: c.points };
+  }
   const part = parts.get(m.part);
   const at = (v) => new THREE.Vector3(...v).applyMatrix4(part.matrix);
   const along = (v) => new THREE.Vector3(...v).transformDirection(part.matrix);
@@ -1211,7 +1246,8 @@ function toggleMeasure(hit) {
   const i = measured.findIndex((m) => m.key === key);
   if (i >= 0) dropOverlay(measured.splice(i, 1)[0].overlay);
   else {
-    const m = hit.edge !== undefined ? { part: hit.part, edge: hit.edge } : { part: hit.part, face: hit.face.id };
+    const m = hit.cut !== undefined ? { part: hit.part, cut: hit.cut }
+      : hit.edge !== undefined ? { part: hit.part, edge: hit.edge } : { part: hit.part, face: hit.face.id };
     measured.push({ ...m, key, overlay: highlight(hit, pickedMaterial, pickedEdgeMaterial) });
   }
   renderMeasure();
@@ -1239,6 +1275,245 @@ function renderMeasure() {
     return row;
   }));
 }
+
+// --- Section ----------------------------------------------------------------
+// One plane cuts the view. Its cap is drawn with the stencil buffer where a ray from the plane is inside a part, and
+// where the plane crosses each face is an edge to measure, computed from the mesh.
+const PLANES = { XY: [0, 0, 1], YZ: [1, 0, 0], ZX: [0, 1, 0] };
+const SHOWN_TOL = 1e-4; // mm a hit may lie on the hidden side and still count as shown
+const HATCH_TILES = 100; // hatch tiles across the cap, which is twice the model's diagonal
+const hatch = (() => {
+  const c = document.createElement("canvas");
+  c.width = c.height = 16;
+  const ctx = c.getContext("2d");
+  ctx.fillStyle = "#dcc9bd";
+  ctx.fillRect(0, 0, 16, 16);
+  ctx.strokeStyle = "#e8590c";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  for (const k of [-16, 0, 16]) {
+    ctx.moveTo(k, 16);
+    ctx.lineTo(k + 16, 0);
+  }
+  ctx.stroke();
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.repeat.set(HATCH_TILES, HATCH_TILES);
+  return t;
+})();
+// Back faces past the plane count up and front faces down: a pixel whose count is not zero looks into a part.
+const stencilMaterial = (side, op) => new THREE.MeshBasicMaterial({
+  side, colorWrite: false, depthWrite: false, depthTest: false,
+  stencilWrite: true, stencilFunc: THREE.AlwaysStencilFunc, stencilFail: op, stencilZFail: op, stencilZPass: op,
+});
+const stencilBack = stencilMaterial(THREE.BackSide, THREE.IncrementWrapStencilOp);
+const stencilFront = stencilMaterial(THREE.FrontSide, THREE.DecrementWrapStencilOp);
+const cap = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({
+  map: hatch, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1, // its lines draw over it
+  stencilWrite: true, stencilRef: 0, stencilFunc: THREE.NotEqualStencilFunc,
+  stencilFail: THREE.ReplaceStencilOp, stencilZFail: THREE.ReplaceStencilOp, stencilZPass: THREE.ReplaceStencilOp,
+}));
+cap.renderOrder = 2;
+cap.frustumCulled = false;
+cap.visible = false;
+cap.onAfterRender = (r) => r.clearStencil();
+scene.add(cap);
+const cutLines = new THREE.Group();
+scene.add(cutLines);
+
+function addStencil(part) {
+  part.stencil = [stencilBack, stencilFront].map((material) => {
+    const s = new THREE.Mesh(part.geometry, material);
+    s.renderOrder = 1;
+    s.visible = false;
+    bindPose(s, part.matrix);
+    world.add(s);
+    return s;
+  });
+}
+/** The first hit of the raycaster's ray on the side the section shows. */
+function shownHit(objects) {
+  const hits = raycaster.intersectObjects(objects, false);
+  return section ? hits.find((h) => sectionPlane.distanceToPoint(h.point) >= -SHOWN_TOL) : hits[0];
+}
+/** Where a ray meets the cap, and the part it is in there. */
+function capHit(ray) {
+  if (!section) return null;
+  const point = ray.intersectPlane(sectionPlane, new THREE.Vector3());
+  if (!point) return null;
+  const n = sectionPlane.normal;
+  const u = (Math.abs(n.x) < 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0)).cross(n).normalize();
+  const v = n.clone().cross(u);
+  for (const [path, c] of cuts) {
+    if (c.lines.visible && insideCut(c.segs, point, u, v)) return { part: path, cap: true, point, distance: ray.origin.distanceTo(point) };
+  }
+  return null;
+}
+function cutOverlay(path, i, material) {
+  const g = new LineGeometry();
+  g.setPositions(cuts.get(path).edges[i].points.flatMap((p) => p.clone().addScaledVector(sectionPlane.normal, 2 * cutLift).toArray()));
+  const line = new Line2(g, material);
+  line.renderOrder = 4;
+  world.add(line);
+  return line;
+}
+/** The range of axis . p over the model. */
+function sectionRange(axis) {
+  const box = modelBox();
+  if (box.isEmpty()) return [0, 0];
+  let lo = Infinity, hi = -Infinity;
+  for (const x of [box.min.x, box.max.x]) for (const y of [box.min.y, box.max.y]) for (const z of [box.min.z, box.max.z]) {
+    const d = axis.x * x + axis.y * y + axis.z * z;
+    lo = Math.min(lo, d);
+    hi = Math.max(hi, d);
+  }
+  return [lo, hi];
+}
+function setSection(next) {
+  section = next;
+  sectionArmed = false;
+  placePlane();
+  recut();
+  renderSectionBar();
+}
+function toggleSection() {
+  if (section) setSection(null);
+  else sectionAlong("XY");
+}
+/** A plane square to a world axis, through the model's middle. */
+function sectionAlong(name) {
+  const [lo, hi] = sectionRange(new THREE.Vector3(...PLANES[name]));
+  setSection({ name, axis: PLANES[name], at: (lo + hi) / 2, base: 0, flip: false });
+}
+/** A plane parallel to a picked flat face, through the model's middle, hiding the side the face looks to. */
+function sectionFromFace(hit) {
+  const part = hit && !hit.cap && parts.get(hit.part);
+  const g = part && part.faceGeom[part.info.faces.findIndex((f) => f.id === hit.face.id)];
+  if (!g?.normal) return; // stays armed until a flat face is clicked
+  const axis = new THREE.Vector3(...g.normal).transformDirection(part.matrix);
+  const [lo, hi] = sectionRange(axis);
+  const base = new THREE.Vector3(...g.origin).applyMatrix4(part.matrix).dot(axis);
+  setSection({ name: `${hit.part}/${hit.face.id}`, axis: axis.toArray(), at: (lo + hi) / 2, base, flip: false });
+}
+function moveSection(offset) {
+  section.at = section.base + offset;
+  placePlane();
+  recut();
+  renderSectionBar();
+}
+function placePlane() {
+  renderer.clippingPlanes = section ? [sectionPlane] : [];
+  if (!section) return;
+  const axis = new THREE.Vector3(...section.axis);
+  sectionPlane.normal.copy(axis).multiplyScalar(section.flip ? 1 : -1);
+  sectionPlane.constant = section.flip ? -section.at : section.at;
+}
+/** Cuts every part with the plane, after the plane, the pose or the model changed. */
+function recut() {
+  for (const c of cuts.values()) c.lines.geometry.dispose();
+  cutLines.clear();
+  cuts = new Map();
+  const stale = measured.filter((x) => x.cut !== undefined);
+  for (const m of stale) {
+    dropOverlay(m.overlay);
+    measured.splice(measured.indexOf(m), 1);
+  }
+  if (stale.length) renderMeasure();
+  if (/\|(cut \d+|cap)$/.test(hoverKey)) hover(null);
+  cap.visible = !!section;
+  if (!section) return;
+  const box = modelBox();
+  const size = box.isEmpty() ? 1 : box.getSize(new THREE.Vector3()).length();
+  const n = sectionPlane.normal;
+  cutLift = size * 1e-5;
+  cap.position.copy(sectionPlane.projectPoint(box.isEmpty() ? new THREE.Vector3() : box.getCenter(new THREE.Vector3()), new THREE.Vector3()))
+    .addScaledVector(n, cutLift);
+  // It faces the hidden side, the only side the cut shows from; from the shown side it would fight the part's faces.
+  cap.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), n.clone().negate());
+  cap.scale.setScalar(2 * size);
+  const inverse = new THREE.Matrix4(), w = new THREE.Vector3();
+  for (const [path, p] of parts) {
+    const local = sectionPlane.clone().applyMatrix4(inverse.copy(p.matrix).invert());
+    const byFace = cutMesh(p.geometry.getAttribute("position").array, p.geometry.index.array, p.groups, local);
+    const segs = [], edges = [];
+    for (const [face, list] of byFace) {
+      const flat = new Array(list.length);
+      for (let i = 0; i < list.length; i += 3) {
+        w.fromArray(list, i).applyMatrix4(p.matrix);
+        flat[i] = w.x;
+        flat[i + 1] = w.y;
+        flat[i + 2] = w.z;
+      }
+      for (const v of flat) segs.push(v);
+      for (const points of chain(flat)) {
+        let length = 0;
+        for (let k = 1; k < points.length; k++) length += points[k].distanceTo(points[k - 1]);
+        edges.push({ face, kind: kindOf(points), length, points });
+      }
+    }
+    const lifted = new Float32Array(segs.length);
+    for (let i = 0; i < segs.length; i += 3) {
+      lifted[i] = segs[i] + 2 * cutLift * n.x;
+      lifted[i + 1] = segs[i + 1] + 2 * cutLift * n.y;
+      lifted[i + 2] = segs[i + 2] + 2 * cutLift * n.z;
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.BufferAttribute(lifted, 3));
+    const lines = new THREE.LineSegments(g, edgeMaterial);
+    lines.renderOrder = 3;
+    cutLines.add(lines);
+    cuts.set(path, { segs, edges, lines });
+  }
+}
+/** A part is cut only while it shows solid: not hidden, and not ghosted behind a preview. */
+function syncSection() {
+  for (const [path, p] of parts) {
+    const on = !!section && p.mesh.visible && p.mesh.material !== ghostMaterial;
+    for (const s of p.stencil) s.visible = on;
+    const c = cuts.get(path);
+    if (c) c.lines.visible = on;
+  }
+}
+function renderSectionBar() {
+  $("section").setAttribute("aria-pressed", String(!!section));
+  $("section-bar").hidden = !section;
+  stage.classList.toggle("picking-plane", sectionArmed);
+  if (!section) return;
+  for (const b of $("section-bar").querySelectorAll("[data-plane]")) {
+    const on = b.dataset.plane === "face" ? sectionArmed || !PLANES[section.name] : !sectionArmed && b.dataset.plane === section.name;
+    b.setAttribute("aria-pressed", String(on));
+  }
+  const [lo, hi] = sectionRange(new THREE.Vector3(...section.axis));
+  const range = $("section-range"), offset = section.at - section.base;
+  range.min = String(Math.min(lo, section.at) - section.base);
+  range.max = String(Math.max(hi, section.at) - section.base);
+  range.step = String((hi - lo) / 1000 || 0.01);
+  range.value = String(offset);
+  if (document.activeElement !== $("section-at")) $("section-at").value = String(Number(offset.toFixed(2)));
+  $("section-name").textContent = sectionArmed ? "Click a flat face" : PLANES[section.name] ? "" : section.name;
+}
+$("section").onclick = toggleSection;
+for (const b of $("section-bar").querySelectorAll("[data-plane]")) {
+  b.onclick = () => {
+    if (b.dataset.plane !== "face") return sectionAlong(b.dataset.plane);
+    sectionArmed = !sectionArmed;
+    setDraw(false);
+    renderSectionBar();
+  };
+}
+$("section-range").oninput = (e) => moveSection(Number(e.target.value));
+$("section-at").onchange = (e) => {
+  const v = Number(e.target.value);
+  if (e.target.value !== "" && Number.isFinite(v)) moveSection(v);
+  else renderSectionBar();
+};
+$("section-flip").onclick = () => {
+  section.flip = !section.flip;
+  placePlane();
+  recut();
+  renderSectionBar();
+};
 
 // Pointer gestures: click measures, drag orbits; in draw mode, click pins a face and drag draws.
 let down = null;
@@ -1311,7 +1586,9 @@ canvas.addEventListener("pointerup", (e) => {
     return;
   }
   if (moved > CLICK_SLOP) return;
+  if (sectionArmed) return sectionFromFace(pick(e));
   const hit = pickAny(e);
+  if (hit?.cap) return; // the cap is no face to measure
   // A sheet is no face to measure: clicking it opens its net.
   const sheet = !hit && pickSheet(e);
   if (sheet) return toggleNet(sheet.path, sheet.surface);
@@ -1328,7 +1605,7 @@ function extendStroke(e) {
   const at = worldAt(e);
   if (!at) return;
   stroke.points.push(at.point.clone());
-  if (at.hit) stroke.faces.set(`${at.hit.part}|${at.hit.face.id}`, { part: at.hit.part, face: at.hit.face.id, point: at.point.clone() });
+  if (at.hit && !at.hit.cap) stroke.faces.set(`${at.hit.part}|${at.hit.face.id}`, { part: at.hit.part, face: at.hit.face.id, point: at.point.clone() });
 }
 function finishStroke() {
   const s = stroke;
@@ -1382,6 +1659,7 @@ function frame(now) {
   }
   stepMotion(now);
   stepPlayback(now);
+  syncSection();
   renderer.render(scene, camera);
   renderGizmo();
   const ctx = ink.getContext("2d");
@@ -1454,6 +1732,7 @@ function applyPose() {
     const part = r.base && parts.get(r.part);
     if (part) r.point.copy(r.base).applyMatrix4(part.matrix);
   }
+  recut();
   if (measured.length) renderMeasure();
 }
 /** The joints the person moved away from the source, for the agent. */
@@ -3237,7 +3516,7 @@ function payload() {
   for (const r of refs) {
     if (r.stroke) {
       for (const f of r.faces) out.push({ n: r.n, part: f.part, face: f.face, point: f.point.toArray() });
-    } else out.push({ n: r.n, part: r.part, face: r.face, point: r.point.toArray() });
+    } else out.push({ n: r.n, part: r.part, ...(r.cut ? { cut: true } : { face: r.face }), point: r.point.toArray() });
   }
   return out;
 }
@@ -3249,6 +3528,7 @@ async function send() {
   if (!opened.entry && !photo.name) return;
   if (!text && !changed.length && !images.length) return;
   const body = { text, refs: payload(), pose: movedJoints(), ...(model && { screenshot: screenshot() }) };
+  if (section && model) body.section = { normal: sectionPlane.normal.toArray(), point: sectionPlane.coplanarPoint(new THREE.Vector3()).toArray() };
   if (photo.name) body.photo = { name: photo.name };
   if (changed.length) body.dims = Object.fromEntries(changed.map((name) => [name, name === photo.name ? photo.doc.dims : drafts.get(name).dims]));
   if (images.length) body.photos = images;
@@ -3428,11 +3708,17 @@ addEventListener("keydown", (e) => {
   else if (e.key === "i" || e.key === "I") setView(view === "model" ? "images" : "model");
   else if (e.key === "d" || e.key === "D") setDraw(!drawMode);
   else if (e.key === "f" || e.key === "F") fit();
+  else if (e.key === "x" || e.key === "X") toggleSection();
   else if ((e.metaKey || e.ctrlKey) && (e.key === "z" || e.key === "Z") && netUndo.length) {
     e.preventDefault();
     undoNetMove();
   }
+  else if (e.key === "Escape" && sectionArmed) {
+    sectionArmed = false;
+    renderSectionBar();
+  }
   else if (e.key === "Escape") {
+    setSection(null);
     setPeek(null);
     openNet(null);
     clearRefs();

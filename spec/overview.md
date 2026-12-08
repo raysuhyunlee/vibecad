@@ -349,6 +349,17 @@
 - a build's `meshes.json` carries each face's surface and each edge as a polyline, with a circle's exact parameters; seams and degenerate edges are left out
 - a rebuild or tab switch clears the picks
 
+## section view
+
+- `X`, or the section button by the tools, cuts the view with one plane through the model's middle, square to Z; `X` again or `Esc` takes it away
+- a bar above the tools picks `XY`, `YZ` or `ZX`, or `Face`, after which a click on a flat face sets a plane parallel to it, hiding the side the face looks to; `Esc` cancels the face pick
+- a slider and a field move the plane in mm, from the origin along the axis, or from the face; flip shows the other side
+- the plane clips everything drawn; where it is inside a part, a hatched cap closes the cut, found with the stencil buffer, and the cut is outlined
+- where the plane crosses a face is a section edge, cut from the display mesh in the viewer; it hovers and measures like an edge, a straight one as a line, so two parallel ones give a wall's thickness; moving the plane or the pose drops picked ones
+- picking ignores the hidden side and stops at the cap; a click on the cap measures nothing, and in draw mode pins the part at that point, inside it
+- a part ghosted by a preview or hidden by the assembly is not cut
+- the section stays with its tab through rebuilds and is never written to the source; a message carries the plane, and a pin on the cap is sent as inside the part
+
 ## agent sessions
 
 - the preview starts one agent turn per message, prompt through stdin
@@ -451,3 +462,4 @@
 - 2026-12-08: an inward `offset` the kernel cannot make goes through tangent arcs, so a projected spline outline insets 5 mm and more past its tight bends and notches
 - 2026-12-08: a boolean merges faces on one surface, and a mesh body lists and picks its faces split at folds, not by name
 - 2026-12-08: the viewer draws a part's lines where its listed faces meet, so a plane running smoothly into a fillet shows its edge
+- 2026-12-08: add the section view: one clipping plane with a hatched cap, whose cut edges measure
