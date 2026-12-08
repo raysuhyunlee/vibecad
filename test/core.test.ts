@@ -528,6 +528,18 @@ test("offsets chain, make a wall with a cut, and refuse to use up or split an ou
   assert.throws(() => offset(rect(1, 1), 0), /non-zero/);
 });
 
+test("a projected spline outline offsets inward past its tight bends and shallow notches", async () => {
+  // A subdivided skin's top edge seen from above: long splines, convex bends of 2.4 mm, and notches 2-3 mm deep.
+  const slab = () => importStep("fixtures/notched-outline.step").named("slab").union(box(300, 300, 1).named("cap").translate(0, 0, 1));
+  const inset = (d: number) => facesOf(extrude(offset(project(onEdge(slab(), edges.of("slab").of("cap"))), -d), 1).named("in"));
+  // Areas of outlines checked within 0.001 mm of d, at 3 mm also against the kernel's own Arc offset.
+  for (const [d, area] of [[3, 23359.585], [5, 22268.05], [8, 20682.19]] as const) {
+    const m = await inset(d);
+    closeTo(m.faces.find((f) => f.id === "in.bottom")!.area, area, 0.5);
+    assert.ok(m.faces.length < 20, `${m.faces.length} faces at ${d}`);
+  }
+});
+
 test("a sketch's outlines split it into profiles, picked by the loops they lie inside or by a point", async () => {
   const sk = sketch({ a: circle(2), b: circle(2, [2, 0]), hole: circle(0.5, [-1, 0]) });
   const lens = await facesOf(extrude(sk.profile("b&a"), 1).named("e"));

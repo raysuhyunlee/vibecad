@@ -277,7 +277,7 @@ export interface KeptFeature {
  * Kept features from another version are rebuilt. Bump this when a change to evaluation can change
  * any feature's solid or face names; the pinned kernel version counts on its own.
  */
-export const FEATURES_VERSION = `9/occt-wasm@${JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies["occt-wasm"]}`;
+export const FEATURES_VERSION = `10/occt-wasm@${JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies["occt-wasm"]}`;
 /** One part's feature results by key, so a changed part rebuilds only the features after the change. `put` gets every feature the build used, kept or new. */
 export interface FeatureStore {
   get(key: string): KeptFeature | undefined;
@@ -3286,12 +3286,13 @@ class Evaluator {
     let wire = k.makeWire(edges.flatMap((e) => k.getSubShapes(e, "edge")));
     for (const distance of p.offsets ?? []) {
       // The kernel keeps corners sharp, but fails where two edges join a fraction of a degree off tangent, as edges
-      // sewn from fitted faces can; there it rounds the corners instead.
+      // sewn from fitted faces can, and on long splines bent tighter than the distance; there the outline is offset
+      // through arcs, rounding its corners.
       let made: ShapeHandle;
       try {
         made = k.offsetWire2D(wire, distance, JoinType.Intersection);
       } catch {
-        made = k.offsetWire2D(wire, distance, JoinType.Arc);
+        made = this.offsetByArcs(wire, distance);
       }
       const wires = k.getSubShapes(made, "wire");
       if (wires.length !== 1 || wires[0] === undefined) {
@@ -3305,6 +3306,121 @@ class Evaluator {
       wire = wires[0];
     }
     return k.makeFace(wire);
+  }
+
+  /**
+   * The edges of a closed wire in order around it, each with its parameters from its start to its end along the wire.
+   */
+  wireRun(wire: ShapeHandle) {
+    const k = this.k;
+    const rest = k.getSubShapes(wire, "edge").map((e) => {
+      const { first, last } = k.curveParameters(e);
+      return { e, first, last, a: tuple(k.curvePointAtParam(e, first)), b: tuple(k.curvePointAtParam(e, last)) };
+    });
+    const out = [{ e: rest[0]!.e, from: rest[0]!.first, to: rest[0]!.last }];
+    let end = rest.shift()!.b;
+    while (rest.length) {
+      const gap = (q: Vec3) => Math.hypot(...sub(q, end));
+      const i = rest.reduce((best, x, j) => (Math.min(gap(x.a), gap(x.b)) < Math.min(gap(rest[best]!.a), gap(rest[best]!.b)) ? j : best), 0);
+      const x = rest.splice(i, 1)[0]!, forward = gap(x.a) <= gap(x.b);
+      out.push(forward ? { e: x.e, from: x.first, to: x.last } : { e: x.e, from: x.last, to: x.first });
+      end = forward ? x.b : x.a;
+    }
+    return out;
+  }
+
+  /**
+   * An offset of a closed wire the kernel cannot offset as it is, as OCCT's own offset does with its approximation
+   * option: the outline is approximated within FIT by tangent arcs, two per span (biarcs), which the kernel offsets
+   * reliably even where a bend tighter than the distance folds the offset or a notch narrower than it closes. The
+   * offset arcs that come from one edge of the outline and meet tangent are then fitted again as one cubic, so a wall
+   * is one face, not hundreds, and a crease where the offset folds stays sharp.
+   */
+  offsetByArcs(wire: ShapeHandle, distance: number): ShapeHandle {
+    const k = this.k, run = this.wireRun(wire);
+    const unit = (v: Vec3) => scale(v, 1 / Math.hypot(...v));
+    const left = (v: Vec3): Vec3 => [-v[1], v[0], 0];
+    /** An arc from p leaving along t and ending at q, as its center and signed radius, or a line where it is straight. */
+    const arc = (p: Vec3, t: Vec3, q: Vec3) => {
+      const chord = sub(q, p), side = dot(chord, left(t));
+      if (Math.abs(side) < 1e-9 * dot(chord, chord)) return { p, q, t, end: t };
+      const r = dot(chord, chord) / (2 * side), u = unit(chord);
+      return { p, q, t, c: add(p, scale(left(t), r)), r, end: sub(scale(u, 2 * dot(t, u)), t) };
+    };
+    const miss = (a: ReturnType<typeof arc>, x: Vec3) => {
+      if (!a.c) {
+        const d = sub(a.q, a.p), s = Math.max(0, Math.min(1, dot(sub(x, a.p), d) / dot(d, d)));
+        return Math.hypot(...sub(x, add(a.p, scale(d, s))));
+      }
+      return Math.abs(Math.hypot(...sub(x, a.c)) - Math.abs(a.r!));
+    };
+    /** The biarc from p0 along t0 to p1 arriving along t1, its two arcs meeting tangent halfway between their tangents' reach. */
+    const biarc = (p0: Vec3, t0: Vec3, p1: Vec3, t1: Vec3) => {
+      const v = sub(p1, p0), c = 1 - dot(t0, t1), vt = dot(v, add(t0, t1));
+      const reach = c < 1e-12 ? dot(v, v) / (4 * dot(v, t0)) : (-vt + Math.sqrt(vt * vt + 2 * c * dot(v, v))) / (2 * c);
+      const j = scale(add(add(p0, scale(t0, reach)), sub(p1, scale(t1, reach))), 1 / 2);
+      const first = arc(p0, t0, j);
+      return [first, arc(j, first.end, p1)];
+    };
+    const arcs: ReturnType<typeof arc>[] = [];
+    for (const { e, from, to } of run) {
+      const at = (u: number) => tuple(k.curvePointAtParam(e, u));
+      const along = (u: number) => scale(unit(tuple(k.curveTangent(e, u))), Math.sign(to - from));
+      const fit = (u0: number, u1: number, depth: number): void => {
+        const pair = biarc(at(u0), along(u0), at(u1), along(u1));
+        const worst = Math.max(...[0.2, 0.4, 0.6, 0.8].map((f) => at(u0 + (u1 - u0) * f)).map((x) => Math.min(...pair.map((a) => miss(a, x)))));
+        if (worst <= FIT / 4 || depth > 12) arcs.push(...pair);
+        else [fit(u0, (u0 + u1) / 2, depth + 1), fit((u0 + u1) / 2, u1, depth + 1)];
+      };
+      const spans = Math.max(2, Math.ceil(k.curveLength(e) / 5));
+      for (let i = 0; i < spans; i++) fit(from + ((to - from) * i) / spans, from + ((to - from) * (i + 1)) / spans, 0);
+    }
+    const approx = k.makeWire(arcs.filter((a) => Math.hypot(...sub(a.q, a.p)) > 1e-9)
+      .map((a) => (a.c ? k.makeTangentArc(vec(a.p), vec(a.t), vec(a.q)) : k.makeLineEdge(vec(a.p), vec(a.q)))));
+    let wires: ShapeHandle[];
+    try {
+      wires = k.getSubShapes(k.offsetWire2D(approx, distance, JoinType.Arc), "wire");
+    } catch {
+      wires = [];
+    }
+    if (wires.length !== 1) return k.makeCompound(wires);
+    // Runs of offset edges from one source edge, meeting tangent.
+    const sources = run.map((x) => x.e), pieces = this.wireRun(wires[0]!);
+    const tangent = (x: (typeof pieces)[number], u: number) => scale(unit(tuple(k.curveTangent(x.e, u))), Math.sign(x.to - x.from));
+    const runs: (typeof pieces)[] = [];
+    let source = -1;
+    for (const x of pieces) {
+      const s = this.segmentOf(x.e, sources), prev = runs.at(-1)?.at(-1);
+      if (prev && s === source && dot(tangent(prev, prev.to), tangent(x, x.from)) > Math.cos(DEG)) runs.at(-1)!.push(x);
+      else runs.push([x]);
+      source = s;
+    }
+    // The last run continues into the first where they meet tangent on one source edge.
+    if (runs.length > 1) {
+      const last = runs.at(-1)!, head = runs[0]!, a = last.at(-1)!, b = head[0]!;
+      if (this.segmentOf(a.e, sources) === this.segmentOf(b.e, sources) && dot(tangent(a, a.to), tangent(b, b.from)) > Math.cos(DEG)) {
+        runs[0] = [...runs.pop()!, ...head];
+      }
+    }
+    const edges = runs.map((r) => {
+      if (r.length === 1) return r[0]!.e;
+      const lengths = r.map((x) => k.curveLength(x.e)), total = lengths.reduce((a, b) => a + b);
+      const ends = [tuple(k.curvePointAtParam(r[0]!.e, r[0]!.from)), tuple(k.curvePointAtParam(r.at(-1)!.e, r.at(-1)!.to))];
+      const point = (q: number) => {
+        if (q === 0) return ends[0]!;
+        if (q === 1) return ends[1]!;
+        let s = q * total, i = 0;
+        while (i < r.length - 1 && s > lengths[i]!) s -= lengths[i++]!;
+        const x = r[i]!;
+        return tuple(k.curvePointAtParam(x.e, x.from + ((x.to - x.from) * s) / lengths[i]!));
+      };
+      const c = fitCurve(point, FIT / 4);
+      if (!c) return undefined;
+      const each = c.knots.filter((q, i) => !i || q !== c.knots[i - 1]);
+      return k.makeBSplineEdge(c.poles.flat(), [], each, each.map((q) => c.knots.filter((y) => y === q).length), 3);
+    });
+    // Where a run is too wiggly to fit, the arcs are kept.
+    return edges.every((e) => e) ? k.makeWire(edges as ShapeHandle[]) : wires[0]!;
   }
 
   selectFaces(n: Where, shape: ShapeHandle, e: Named, names: string[]) {

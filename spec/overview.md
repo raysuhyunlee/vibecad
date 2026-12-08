@@ -59,7 +59,7 @@
 - `round` cannot touch a spline; put a line or arc between them
 - `closedSpline(points)` is a smooth closed outline with no seam, and one wall, `side`
 - it is a periodic cubic with chord-length knots, smooth to curvature at every point, so its shape does not depend on which point comes first; OCCT's periodic interpolation is not used, since it doubles the knot at the first point
-- `offset(profile, distance)` moves an outline outward, or inward when negative, whichever way it was drawn; corners stay sharp, and offsets chain; where the kernel cannot keep them sharp, as at a joint a fraction of a degree off tangent, the corners are rounded instead
+- `offset(profile, distance)` moves an outline outward, or inward when negative, whichever way it was drawn; corners stay sharp, and offsets chain; where the kernel cannot keep them sharp, as at a joint a fraction of a degree off tangent or on a long spline bent tighter than the distance, the outline is approximated within 0.001 mm by tangent arcs, which the kernel offsets with round corners, and the offset is fitted again as one cubic per source segment and smooth run, so a notch narrower than the distance closes cleanly
 - an offset wall keeps the name of its nearest segment; the kernel can split an offset spline, so its wall gets `~2` and so on
 - an offset that leaves anything but one outline is `BAD_OFFSET`
 - `offset(curve, distance)` of an open curve, from `path().open()`, is the outline around it, `distance` away on both sides, with round ends, like a slot an end mill cuts; its wall is `side`, and `distance` is positive
@@ -447,3 +447,4 @@
 - 2026-12-07: add `surface.trim`, which splits a surface by curves pulled onto it along its normal
 - 2026-12-07: `surface.trim` takes a surface, trimming both where they cross, and add `surface.fillet`, which rounds a sheet's seams with a strip tangent to both faces
 - 2026-12-07: add `surface.mirror`
+- 2026-12-08: an inward `offset` the kernel cannot make goes through tangent arcs, so a projected spline outline insets 5 mm and more past its tight bends and notches
