@@ -1728,3 +1728,39 @@ test("a cage edit takes named points, and fades out over its falloff from a bord
   assert.throws(() => flat.move("row", [0, 0, 1], { from: "a" }), /needs a falloff/);
   await assert.rejects(build(part("P", () => thicken(flat.extrude("row", 1), 1))()), (e: CadError) => e.code === "BAD_CAGE");
 });
+
+test("offset moves a surface along its normal, keeping its side and names, for a net and a subd alike", async () => {
+  const plate = surface([[[0, 0, 0], [0, 10, 0]], [[10, 0, 0], [10, 10, 0]]]).named("plate");
+  const up = await facesOf(thicken(plate.offset(1), 1).named("t"));
+  closeTo(up.bbox.min[2], 1, 1e-6);
+  closeTo(up.bbox.max[2], 2, 1e-6);
+  // Thickened like a cut or union, its skins are named after the face they lie over.
+  assert.deepEqual(up.faces.map((f) => f.id).sort().slice(0, 3), ["t.bottom.plate", "t.top.plate", "t.wall.plate"]);
+  // Against the normal, the offset still faces up, so thickening by 1 grows back to the original plane.
+  const down = await facesOf(thicken(plate.offset(-1), 1));
+  closeTo(down.bbox.min[2], -1, 1e-6);
+  closeTo(down.bbox.max[2], 0, 1e-6);
+  const points: Vec3[] = [];
+  for (let j = 0; j < 3; j++) for (let i = 0; i < 3; i++) points.push([i * 10, j * 10, 0]);
+  const flat = subd({ points, faces: { a: [[0, 1, 4, 3], [1, 2, 5, 4], [3, 4, 7, 6], [4, 5, 8, 7]] } });
+  const sheet = await facesOf(thicken(flat.offset(2), -1).named("s"));
+  closeTo(sheet.bbox.min[2], 1, 1e-4);
+  closeTo(sheet.bbox.max[2], 2, 1e-4);
+  assert.ok(sheet.faces.some((f) => f.id === "s.top.a"));
+  assert.throws(() => flat.offset(2).move("a", [0, 0, 1]), /only offset and extend/);
+});
+
+test("extend runs a subd's sheet on past its open edges, and a mesh body's named edges project like a solid's", async () => {
+  const points: Vec3[] = [];
+  for (let j = 0; j < 3; j++) for (let i = 0; i < 3; i++) points.push([i * 10, j * 10, 0]);
+  const flat = subd({ points, faces: { a: [[0, 1, 4, 3], [1, 2, 5, 4], [3, 4, 7, 6], [4, 5, 8, 7]] } });
+  const wide = await facesOf(thicken(flat.extend(5), -1));
+  closeTo(wide.bbox.min[0], -5, 1e-4);
+  closeTo(wide.bbox.max[1], 25, 1e-4);
+  assert.throws(() => flat.extend(5).move("a", [0, 0, 1]), /only offset and extend/);
+  // The plate's top edge, where it meets its wall, projected as an outline: a 20 x 20 square, extruded 1.
+  const plate = thicken(flat, -1).named("p");
+  const outline = project(onEdge(plate, edges.of("p.top").of("p.wall")));
+  const block = await facesOf(extrude(outline, 1, plane([0, 0, 5])));
+  closeTo(block.volume, 400, 1);
+});

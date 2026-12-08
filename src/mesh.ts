@@ -247,16 +247,62 @@ export function subdivide(cage: Cage, levels: number): { points: Vec3[]; faces: 
  * The subdivided sheet thickened along its point normals: top on the normal's side, bottom, and a wall along the open
  * edges. Groups: top.<name> and bottom.<name> per cage group, then wall.
  */
-export function thickenSheet(sheet: ReturnType<typeof subdivide>, thickness: number): Tris & { names: string[] } {
-  const { points, faces, group, names } = sheet;
-  const V = points.length;
-  // Point normals, weighted by face area; each point moves the thickness along its normal.
+/** Each point moved distance along its normal, the faces' around it weighted by area. */
+function moveAlongNormals(points: Vec3[], faces: number[][], distance: number): Vec3[] {
   const normal = points.map((): Vec3 => [0, 0, 0]);
   for (const f of faces) {
     const n = polyNormal(f.map((i) => points[i]!));
     for (const i of f) normal[i] = add(normal[i]!, n);
   }
-  const moved = points.map((p, i) => add(p, scale(unit(normal[i]!), thickness)));
+  return points.map((p, i) => add(p, scale(unit(normal[i]!), distance)));
+}
+
+/** The subdivided sheet moved distance along its normals, as thicken moves its far side. */
+export function offsetSheet(sheet: ReturnType<typeof subdivide>, distance: number): ReturnType<typeof subdivide> {
+  return { ...sheet, points: moveAlongNormals(sheet.points, sheet.faces, distance) };
+}
+
+/**
+ * The subdivided sheet run on past its open edges by distance, along the surface: a strip of faces at each open edge,
+ * in its face's group, out from each edge point square to the edge in the sheet's tangent plane.
+ */
+export function extendSheet(sheet: ReturnType<typeof subdivide>, distance: number): ReturnType<typeof subdivide> {
+  const { points, faces, group } = sheet;
+  const half = new Set(faces.flatMap((f) => f.map((a, j) => `${a},${f[(j + 1) % f.length]}`)));
+  const normal = points.map((): Vec3 => [0, 0, 0]);
+  for (const f of faces) {
+    const n = polyNormal(f.map((i) => points[i]!));
+    for (const i of f) normal[i] = add(normal[i]!, n);
+  }
+  // Each open edge, as its face runs it, and the outward direction at each of its points.
+  const open: Array<{ a: number; b: number; g: number }> = [];
+  const out = new Map<number, Vec3>();
+  faces.forEach((f, fi) => f.forEach((a, j) => {
+    const b = f[(j + 1) % f.length]!;
+    if (half.has(`${b},${a}`)) return;
+    open.push({ a, b, g: group[fi]! });
+    const d = [0, 1, 2].map((k) => points[b]![k]! - points[a]![k]!) as Vec3;
+    for (const i of [a, b]) {
+      const n = unit(normal[i]!), side = cross(d, n);
+      out.set(i, add(out.get(i) ?? [0, 0, 0], unit(side)));
+    }
+  }));
+  if (!open.length) throw new Error("extend: the sheet has no open edge");
+  const moved = new Map<number, number>();
+  const all = points.map((p) => [...p] as Vec3);
+  for (const [i, o] of out) moved.set(i, all.push(add(points[i]!, scale(unit(o), distance))) - 1);
+  return {
+    ...sheet,
+    points: all,
+    faces: [...faces, ...open.map(({ a, b }) => [b, a, moved.get(a)!, moved.get(b)!])],
+    group: [...group, ...open.map((e) => e.g)],
+  };
+}
+
+export function thickenSheet(sheet: ReturnType<typeof subdivide>, thickness: number): Tris & { names: string[] } {
+  const { points, faces, group, names } = sheet;
+  const V = points.length;
+  const moved = moveAlongNormals(points, faces, thickness);
   const pos = new Float64Array(6 * V);
   [...points, ...moved].forEach((p, i) => pos.set(p, 3 * i));
   const tri: number[] = [], grp: number[] = [];
@@ -295,12 +341,7 @@ export function thickenSheet(sheet: ReturnType<typeof subdivide>, thickness: num
 export function sweepSheet(sheet: ReturnType<typeof subdivide>, offset: number, dir: Vec3, length: number): Tris {
   const { points, faces } = sheet;
   const V = points.length;
-  const normal = points.map((): Vec3 => [0, 0, 0]);
-  for (const f of faces) {
-    const n = polyNormal(f.map((i) => points[i]!));
-    for (const i of f) normal[i] = add(normal[i]!, n);
-  }
-  const top = points.map((p, i) => add(p, scale(unit(normal[i]!), offset)));
+  const top = moveAlongNormals(points, faces, offset);
   // The sheet's normal must face along dir for the swept solid to lie behind it.
   const along = faces.reduce((s, f) => s + dot(polyNormal(f.map((i) => top[i]!)), dir), 0) > 0;
   const back = top.map((p) => add(p, scale(dir, -length)));
@@ -416,6 +457,7 @@ function avg(ps: Vec3[]): Vec3 {
 const add = (a: Vec3, b: Vec3): Vec3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
 const scale = (a: Vec3, s: number): Vec3 => [a[0] * s, a[1] * s, a[2] * s];
 const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a: Vec3, b: Vec3): Vec3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 const dist = (a: Vec3, b: Vec3) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 const unit = (a: Vec3): Vec3 => scale(a, 1 / (Math.hypot(...a) || 1));
 /** A polygon's normal times its area (Newell). */

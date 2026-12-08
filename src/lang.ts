@@ -844,6 +844,15 @@ export abstract class Surface {
     if (!(Number.isFinite(r) && r > 0)) throw new Error(`fillet: radius must be a positive number, got ${r}`);
     return new SurfaceOp("fillet", this, [], callerSrc(), undefined, undefined, { edges, r });
   }
+  /** The surface moved distance along its normal, against it when negative. Its faces keep their names. */
+  offset(distance: number): Surface {
+    if (!Number.isFinite(distance) || distance === 0) throw new Error(`offset: distance must be a non-zero number, got ${distance}`);
+    return new SurfaceOp("offset", this, [], callerSrc(), undefined, undefined, undefined, undefined, distance);
+  }
+  /** The surface run on past its open edges by distance, along itself. Only a subd takes it so far. */
+  extend(_distance: number): Surface {
+    throw new Error("extend: only a subd extends so far");
+  }
   /** The surface reflected in the plane through point square to normal. Its faces and edges keep their names. */
   mirror(normal: Axis | Vec3, point: Vec3 = [0, 0, 0]): SurfaceOp {
     return new SurfaceOp("mirror", this, [], callerSrc(), undefined, undefined, undefined, { normal: toVec(normal), point });
@@ -856,7 +865,7 @@ export abstract class Surface {
 }
 /** A surface trimmed by solids, curves or another surface, filleted, or sewn to other surfaces. Resolved when the model builds. */
 export class SurfaceOp extends Surface {
-  readonly op: "cut" | "trim" | "union" | "fillet" | "mirror";
+  readonly op: "cut" | "trim" | "union" | "fillet" | "mirror" | "offset";
   readonly base: Surface;
   readonly with: Array<Solid | Surface>;
   /** A trim's curves, by the name of the edges they make, none when it trims by a surface, and the points whose pieces it keeps. */
@@ -865,9 +874,11 @@ export class SurfaceOp extends Surface {
   readonly filletBy?: { edges: EdgeSel; r: number };
   /** A mirror's plane. */
   readonly mirrorIn?: { normal: Vec3; point: Vec3 };
+  /** An offset's distance along the normal. */
+  readonly offsetBy?: number;
   constructor(
     op: SurfaceOp["op"], base: Surface, others: Array<Solid | Surface>, src: Src, name?: string, trimBy?: SurfaceOp["trimBy"],
-    filletBy?: SurfaceOp["filletBy"], mirrorIn?: SurfaceOp["mirrorIn"],
+    filletBy?: SurfaceOp["filletBy"], mirrorIn?: SurfaceOp["mirrorIn"], offsetBy?: number,
   ) {
     super(src, name);
     this.op = op;
@@ -876,9 +887,10 @@ export class SurfaceOp extends Surface {
     if (trimBy) this.trimBy = trimBy;
     if (filletBy) this.filletBy = filletBy;
     if (mirrorIn) this.mirrorIn = mirrorIn;
+    if (offsetBy !== undefined) this.offsetBy = offsetBy;
   }
   named(name: string): SurfaceOp {
-    return new SurfaceOp(this.op, this.base, this.with, this.src, name, this.trimBy, this.filletBy, this.mirrorIn);
+    return new SurfaceOp(this.op, this.base, this.with, this.src, name, this.trimBy, this.filletBy, this.mirrorIn, this.offsetBy);
   }
   override get inputs(): Solid[] {
     return [...new Set([this.base, ...this.with].flatMap((x) => (x instanceof Solid ? [x] : x.inputs)))];
@@ -889,6 +901,7 @@ export class SurfaceOp extends Surface {
       ...(this.trimBy && { trimBy: this.trimBy }),
       ...(this.filletBy && { filletBy: this.filletBy }),
       ...(this.mirrorIn && { mirrorIn: this.mirrorIn }),
+      ...(this.offsetBy !== undefined && { offsetBy: this.offsetBy }),
     };
   }
 }
@@ -1022,7 +1035,7 @@ export function thicken(surface: Surface, thickness: number): Solid {
  * selecting "eave" and "eave.side". move and scale take the points of either; extrude and crease take face groups.
  */
 export type Selector = string | string[];
-export type CageOp = "subd" | "move" | "scale" | "extrude" | "crease";
+export type CageOp = "subd" | "move" | "scale" | "extrude" | "crease" | "offset" | "extend";
 /**
  * A subdivision surface: a control cage smoothed by Catmull-Clark subdivision into a mesh. Each edit of the cage is a
  * step of its own, on the one before, so changing an early step carries through the later ones.
@@ -1043,6 +1056,10 @@ export class Subd extends Surface {
     return new Subd(this.op, this.args, this.base, this.levels, this.src, name);
   }
   private step(op: CageOp, args: Record<string, unknown>) {
+    const sheetOps = ["offset", "extend"];
+    if (sheetOps.includes(this.op) && !sheetOps.includes(op)) {
+      throw new Error(`${op}: after ${this.op}, which moves the subdivided sheet, a subd takes only offset and extend; edit the cage first`);
+    }
     for (const v of [args.sel, args.other, args.from].filter((x) => x !== undefined)) {
       const list = typeof v === "string" ? [v] : v;
       if (!Array.isArray(list) || !list.length || list.some((x) => typeof x !== "string" || !x)) throw new Error(`${op}: select faces by one or more group names`);
@@ -1075,6 +1092,19 @@ export class Subd extends Surface {
   /** Keeps sharp the edges between the selected faces and the other selection, or else round the selection's edge. */
   crease(sel: Selector, other?: Selector): Subd {
     return this.step("crease", other === undefined ? { sel } : { sel, other });
+  }
+  /**
+   * The subdivided sheet moved distance along its normal at each point, as thicken moves its far side. It applies to
+   * the sheet, not the cage, so it is a subd's last step.
+   */
+  override offset(distance: number): Subd {
+    if (!Number.isFinite(distance) || distance === 0) throw new Error(`offset: distance must be a non-zero number, got ${distance}`);
+    return this.step("offset", { distance });
+  }
+  /** The subdivided sheet run on past its open edges by distance, along the surface. Like offset, a step on the sheet. */
+  override extend(distance: number): Subd {
+    if (!(distance > 0)) throw new Error(`extend: distance must be positive, got ${distance}`);
+    return this.step("extend", { distance });
   }
   cut(): never {
     throw new Error("cut: a subd takes thicken and extrude's upTo; cut the solid instead");

@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { BooleanOp, JoinType, OcctKernel, SweepMode, TransitionMode, type EvolutionData, type LabelTag, type ShapeHandle } from "occt-wasm";
-import { boolean as meshBoolean, brepOf, editCage, loadManifold, sheetTris, subdivide, sweepSheet, thickenSheet, transformTris, type Tris } from "./mesh.ts";
+import { boolean as meshBoolean, brepOf, editCage, extendSheet, loadManifold, offsetSheet, sheetTris, subdivide, sweepSheet, thickenSheet, transformTris, type Tris } from "./mesh.ts";
 import { netCoords } from "./net.ts";
 import type { Profiler } from "./profile.ts";
 import { blendSections, FIT, fitCurve, fitGrid, meet, Track, type SectionSurface, type Support } from "./sections.ts";
@@ -56,7 +56,7 @@ export interface SketchInfo {
 export interface SurfaceInfo {
   name: string;
   /** The function that made it. */
-  op: "surface" | "multiSection" | "railRevolveSurface" | "cut" | "trim" | "union" | "fillet" | "mirror" | "subd" | "move" | "scale" | "extrude" | "crease";
+  op: "surface" | "multiSection" | "railRevolveSurface" | "cut" | "trim" | "union" | "fillet" | "mirror" | "offset" | "subd" | "move" | "scale" | "extrude" | "crease" | "extend";
   sketches?: SketchInfo[];
   src: Src;
   /** Absent, with degree and editable, for a surface of several faces; it has a mesh in its part's `sheets`. */
@@ -1467,6 +1467,28 @@ class Evaluator {
     }
     if (s.op === "trim") return this.trim(s, base, rimsIn(base));
     if (s.op === "fillet") return this.filletSheet(s, base, rimsIn(base));
+    if (s.op === "offset") {
+      // The far skin of the surface thickened by the distance, which thicken fits as NURBS, turned to face as the surface does.
+      const d = s.offsetBy!, node = new Solid("thicken", { surface: s.base, thickness: d }, [], s.src, "offset");
+      const thick = this.thicken(node, s.base, d), prefix = `offset.${d > 0 ? "top" : "bottom"}`;
+      const names = [...new Set(base.tags.values())].map((t) => t.name);
+      const tags = new Map<number, { name: string }>();
+      const faces = this.faces(thick.shape).flatMap((f) => {
+        const name = thick.tags.get(this.hash(f))!.name;
+        if (name !== prefix && !name.startsWith(`${prefix}.`) && !name.startsWith(`${prefix}[`)) return [];
+        // Each takes the name of the face it lies over: thicken names the far skin after it, or after its section segment.
+        const rest = name.slice(prefix.length).replace(/^\./, "");
+        const own = names.length === 1 ? names[0]! : names.find((x) => x === rest || x.endsWith(`.${rest}`) || x.endsWith(rest)) ?? s.base.name ?? "surface";
+        const g = d > 0 ? f : k.reverseShape(f);
+        tags.set(this.hash(g), { name: own });
+        return [g];
+      });
+      // Sewing one face leaves no shell.
+      const shells = faces.length === 1 ? faces : this.sewn(faces, 1e-6);
+      const shape = shells.length === 1 ? shells[0]! : k.makeCompound(shells);
+      const kept = new Map(this.faces(shape).map((f) => [this.hash(f), tags.get(this.hash(f)) ?? { name: s.base.name ?? "surface" }]));
+      return { shape, tags: kept, rims: new Map() };
+    }
     if (s.op === "mirror") {
       // A transform keeps the order of a shape's faces and edges, so each takes the name of the one it came from.
       const { normal, point } = s.mirrorIn!, shape = k.mirror(base.shape, vec(point), vec(normal));
@@ -2320,7 +2342,8 @@ class Evaluator {
     if (!c) {
       const a = s.args as any;
       try {
-        c = s.op === "subd" ? a.cage as Cage : editCage(this.cageOf(s.base!), s.op, a, s.name ?? s.op);
+        // An offset moves the sheet, not the cage, so its cage is the one before.
+        c = s.op === "subd" ? a.cage as Cage : s.op === "offset" || s.op === "extend" ? this.cageOf(s.base!) : editCage(this.cageOf(s.base!), s.op, a, s.name ?? s.op);
       } catch (e) {
         if (e instanceof CadError) throw e;
         throw new CadError("BAD_CAGE", e instanceof Error ? e.message : String(e), s.src, "Select faces by their group names, as the message lists them.");
@@ -2330,8 +2353,17 @@ class Evaluator {
     return c;
   }
 
-  sheetOf(_n: Solid | undefined, s: Subd) {
+  sheetOf(_n: Solid | undefined, s: Subd): ReturnType<typeof subdivide> {
     let sheet = this.subdSheets.get(s);
+    if (!sheet && (s.op === "offset" || s.op === "extend")) {
+      const base = this.sheetOf(_n, s.base!), d = (s.args as { distance: number }).distance;
+      try {
+        sheet = s.op === "offset" ? offsetSheet(base, d) : extendSheet(base, d);
+      } catch (e) {
+        throw new CadError("BAD_SURFACE", e instanceof Error ? e.message : String(e), s.src, "extend runs a sheet on past its open edges; a closed sheet has none.");
+      }
+      this.subdSheets.set(s, sheet);
+    }
     if (!sheet) {
       const c = this.cageOf(s);
       try {
@@ -2417,6 +2449,96 @@ class Evaluator {
     }
     const to = this.tagId(farTag);
     return this.meshSolid(n, { ...r, group: r.group.map((g) => (g === ids[0] ? to : g)) });
+  }
+
+  readonly meshEdgeCache = new Map<number, Array<{ edge: ShapeHandle; names: string[] }>>();
+  /**
+   * A mesh body's edges: where two faces of different names meet, chained from the triangles and fitted as splines,
+   * so selections, onEdge and project take them as they take a solid's. Only `of` and `between` select them.
+   */
+  meshEdges(e: Evaluated): Array<{ edge: ShapeHandle; names: string[] }> {
+    const k = this.k, key = this.hash(e.shape);
+    const hit = this.meshEdgeCache.get(key);
+    if (hit) return hit;
+    const { positions: p, indices: ix, faceGroups: g } = k.meshShape(e.shape, MESH);
+    // Faces' triangles keep their own copies of shared points, so points are joined by place.
+    const ids = new Map<string, number>(), at: Vec3[] = [];
+    const id = (i: number) => {
+      const q: Vec3 = [p[3 * i]!, p[3 * i + 1]!, p[3 * i + 2]!], s = q.map((x) => Math.round(x * 1e4)).join(",");
+      let j = ids.get(s);
+      if (j === undefined) ids.set(s, (j = at.push(q) - 1));
+      return j;
+    };
+    const sides = new Map<string, { a: number; b: number; names: Set<string> }>();
+    for (let f = 0; g && f < g.length; f += 3) {
+      const name = e.tags.get(g[f + 2]!)?.name ?? "";
+      for (let t = g[f]!; t < g[f]! + g[f + 1]!; t += 3) {
+        const v = [id(ix[t]!), id(ix[t + 1]!), id(ix[t + 2]!)];
+        for (let j = 0; j < 3; j++) {
+          const a = Math.min(v[j]!, v[(j + 1) % 3]!), b = Math.max(v[j]!, v[(j + 1) % 3]!);
+          if (a === b) continue;
+          const s = sides.get(`${a},${b}`) ?? { a, b, names: new Set<string>() };
+          s.names.add(name);
+          sides.set(`${a},${b}`, s);
+        }
+      }
+    }
+    // Segments between two names, by the pair, chained end to end; a loop is cut in two, each fitted as an open spline.
+    const pairs = new Map<string, Array<[number, number]>>();
+    for (const { a, b, names } of sides.values()) {
+      if (names.size !== 2) continue;
+      const pair = [...names].sort().join("\n");
+      (pairs.get(pair) ?? pairs.set(pair, []).get(pair)!).push([a, b]);
+    }
+    const chains: Array<{ pair: string; ids: number[] }> = [];
+    for (const [pair, segs] of pairs) {
+      const next = new Map<number, number[]>();
+      for (const [a, b] of segs) next.set(a, [...(next.get(a) ?? []), b]), next.set(b, [...(next.get(b) ?? []), a]);
+      const used = new Set<string>();
+      const take = (a: number, b: number) => used.add(a < b ? `${a},${b}` : `${b},${a}`);
+      const free = (a: number, b: number) => !used.has(a < b ? `${a},${b}` : `${b},${a}`);
+      // Start at a chain's end where there is one, so an open chain is walked whole.
+      const starts = [...next.keys()].sort((x, y) => (next.get(x)!.length === 2 ? 1 : 0) - (next.get(y)!.length === 2 ? 1 : 0));
+      for (const s0 of starts) {
+        for (const first of next.get(s0)!) {
+          if (!free(s0, first)) continue;
+          const chain = [s0, first];
+          take(s0, first);
+          for (;;) {
+            const here = chain.at(-1)!, to = next.get(here)!.find((x) => free(here, x));
+            if (to === undefined || next.get(here)!.length !== 2) break;
+            take(here, to);
+            chain.push(to);
+          }
+          chains.push({ pair, ids: chain });
+        }
+      }
+    }
+    // Where three faces meet, the triangles can leave a chain of a few hundredths; its ends become one point, so its
+    // neighbors meet there and no edge is shorter than the kernel can join.
+    const root = at.map((_, i) => i), find = (i: number): number => (root[i] === i ? i : (root[i] = find(root[i]!)));
+    const length = (ids: number[]) => ids.slice(1).reduce((t, i, j) => t + Math.hypot(...sub(at[i]!, at[ids[j]!]!)), 0);
+    for (const c of chains) if (c.ids[0] !== c.ids.at(-1) && length(c.ids) < 0.05) root[find(c.ids.at(-1)!)] = find(c.ids[0]!);
+    const out: Array<{ edge: ShapeHandle; names: string[] }> = [];
+    for (const { pair, ids } of chains) {
+      const merged = ids.map(find).filter((i, j, all) => j === 0 || i !== all[j - 1]);
+      if (merged.length < 2) continue;
+      const pts = merged.map((i) => at[i]!);
+      const pieces = merged.at(-1) === merged[0] ? [pts.slice(0, (pts.length >> 1) + 1), pts.slice(pts.length >> 1)] : [pts];
+      for (const piece of pieces) {
+        if (piece.length < 2) continue;
+        // A cubic through points about a millimetre apart: through every triangle corner it would wave between them.
+        const kept = piece.filter((q, j) => j === 0 || j === piece.length - 1 || Math.hypot(...sub(q, piece[j - 1]!)) > 1e-9);
+        const thin = [kept[0]!];
+        for (const q of kept.slice(1, -1)) if (Math.hypot(...sub(q, thin.at(-1)!)) >= 1) thin.push(q);
+        if (thin.length > 1 && Math.hypot(...sub(kept.at(-1)!, thin.at(-1)!)) < 0.5) thin.pop();
+        thin.push(kept.at(-1)!);
+        const edge = thin.length === 2 ? k.makeLineEdge(vec(thin[0]!), vec(thin[1]!)) : k.interpolatePoints(thin.map(vec));
+        out.push({ edge, names: pair.split("\n") });
+      }
+    }
+    this.meshEdgeCache.set(key, out);
+    return out;
   }
 
   /** Moves or scales a mesh body; other features cannot take one. */
@@ -3182,6 +3304,12 @@ class Evaluator {
 
   selectEdges(n: Where, solid: ShapeHandle, e: Named, sel: EdgeSel) {
     const k = this.k;
+    if ((e as Evaluated).mesh) {
+      const out = this.meshEdges(e as Evaluated).filter(({ names }) => sel.filters.every((f) => f.kind === "of" && names.some((name) => matches(name, f.face))))
+        .map((x) => x.edge);
+      if (!out.length) throw this.noMatch(n, "edges", e);
+      return out;
+    }
     const edgeFaces = new Map<number, string[]>();
     for (const f of this.faces(solid)) {
       const name = e.tags.get(this.hash(f))?.name ?? "";
