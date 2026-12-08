@@ -2,6 +2,9 @@
 // Nothing here touches the kernel. eval.ts turns the graph into geometry.
 import { basename, dirname, resolve } from "node:path";
 
+import type { Cage } from "./mesh.ts";
+export type { Cage } from "./mesh.ts";
+
 export type Vec3 = [number, number, number];
 export interface Src {
   file: string;
@@ -1014,6 +1017,110 @@ export function thicken(surface: Surface, thickness: number): Solid {
   if (!Number.isFinite(thickness) || thickness === 0) throw new Error(`thicken: thickness must be a non-zero number, got ${thickness}`);
   return new Solid("thicken", { surface, thickness }, surface.inputs);
 }
+/**
+ * Cage faces by group name, or points by set name: a name selects its group or set and those under it, "eave"
+ * selecting "eave" and "eave.side". move and scale take the points of either; extrude and crease take face groups.
+ */
+export type Selector = string | string[];
+export type CageOp = "subd" | "move" | "scale" | "extrude" | "crease";
+/**
+ * A subdivision surface: a control cage smoothed by Catmull-Clark subdivision into a mesh. Each edit of the cage is a
+ * step of its own, on the one before, so changing an early step carries through the later ones.
+ */
+export class Subd extends Surface {
+  readonly op: CageOp;
+  readonly args: Record<string, unknown>;
+  readonly base?: Subd;
+  readonly levels: number;
+  constructor(op: CageOp, args: Record<string, unknown>, base: Subd | undefined, levels: number, src: Src, name?: string) {
+    super(src, name);
+    this.op = op;
+    this.args = args;
+    if (base) this.base = base;
+    this.levels = levels;
+  }
+  named(name: string): Subd {
+    return new Subd(this.op, this.args, this.base, this.levels, this.src, name);
+  }
+  private step(op: CageOp, args: Record<string, unknown>) {
+    for (const v of [args.sel, args.other, args.from].filter((x) => x !== undefined)) {
+      const list = typeof v === "string" ? [v] : v;
+      if (!Array.isArray(list) || !list.length || list.some((x) => typeof x !== "string" || !x)) throw new Error(`${op}: select faces by one or more group names`);
+    }
+    return new Subd(op, args, this, this.levels, callerSrc());
+  }
+  /**
+   * Moves the selected points by `by`. With falloff, in mm, points at the border stay and the move grows smoothly to
+   * all of it that far from the border, so the edit blends into the faces around it. The border is the points of
+   * `from`, else the selected points next to unselected ones.
+   */
+  move(sel: Selector, by: Vec3, opts: { falloff?: number; from?: Selector } = {}): Subd {
+    if (by.length !== 3 || !by.every(Number.isFinite)) throw new Error("move: by needs three finite numbers");
+    return this.step("move", { sel, by, ...falloffOf("move", opts) });
+  }
+  /** Scales the selected points about origin, by one factor or one per axis, a zero flattening onto origin's plane. falloff as for move. */
+  scale(sel: Selector, factor: number | Vec3, origin: Vec3 = [0, 0, 0], opts: { falloff?: number; from?: Selector } = {}): Subd {
+    const f = typeof factor === "number" ? [factor, factor, factor] : factor;
+    if (f.length !== 3 || !f.every(Number.isFinite) || !origin.every(Number.isFinite)) throw new Error("scale: factor and origin need finite numbers");
+    return this.step("scale", { sel, factor: f, origin, ...falloffOf("scale", opts) });
+  }
+  /**
+   * Extrudes the selected faces along their normal by distance, as one region: they move out as the cap, keeping
+   * their groups, and new faces round the region's edge are the group named after this step.
+   */
+  extrude(sel: Selector, distance: number): Subd {
+    if (!Number.isFinite(distance) || distance === 0) throw new Error(`extrude: distance must be a non-zero number, got ${distance}`);
+    return this.step("extrude", { sel, distance });
+  }
+  /** Keeps sharp the edges between the selected faces and the other selection, or else round the selection's edge. */
+  crease(sel: Selector, other?: Selector): Subd {
+    return this.step("crease", other === undefined ? { sel } : { sel, other });
+  }
+  cut(): never {
+    throw new Error("cut: a subd takes thicken and extrude's upTo; cut the solid instead");
+  }
+  trim(): never {
+    throw new Error("trim: a subd takes thicken and extrude's upTo; cut the solid instead");
+  }
+  fillet(): never {
+    throw new Error("fillet: a subd's edges round by subdivision; leave out a crease instead");
+  }
+  mirror(): never {
+    throw new Error("mirror: mirror the solid made from the subd instead");
+  }
+  union(): never {
+    throw new Error("union: build one cage, or union the solids");
+  }
+  /** Only the geometry, so a feature's key does not change when the call moves. */
+  toJSON(): unknown {
+    return { op: this.op, args: this.args, levels: this.levels, ...(this.op === "extrude" && { name: this.name }), ...(this.base && { base: this.base.toJSON() }) };
+  }
+}
+function falloffOf(op: string, opts: { falloff?: number; from?: Selector }) {
+  if (opts.falloff === undefined) {
+    if (opts.from !== undefined) throw new Error(`${op}: from needs a falloff`);
+    return {};
+  }
+  if (!(opts.falloff > 0)) throw new Error(`${op}: falloff must be a positive distance, got ${opts.falloff}`);
+  return { falloff: opts.falloff, ...(opts.from !== undefined && { from: opts.from }) };
+}
+/**
+ * A subdivision surface from a control cage: points, and faces of point indices grouped by name, counterclockwise
+ * seen from the side the normal faces. levels, default 3, is how many times each face splits in four. creases are
+ * point index pairs kept sharp; open edges always are. Its edits, such as move and extrude, chain on it; thicken makes
+ * it a mesh body.
+ */
+export function subd(cage: Cage, opts: { levels?: number } = {}): Subd {
+  const levels = opts.levels ?? 3;
+  if (!Number.isInteger(levels) || levels < 1 || levels > 5) throw new Error(`subd: levels must be an integer from 1 to 5, got ${levels}`);
+  if (!cage.points.length || cage.points.some((q) => q.length !== 3 || !q.every(Number.isFinite))) throw new Error("subd: every point needs three finite numbers");
+  if (!Object.keys(cage.faces).length) throw new Error("subd: the cage needs faces");
+  for (const [k, v] of Object.entries(cage.sets ?? {})) {
+    if (v.some((i) => !Number.isInteger(i) || i < 0 || i >= cage.points.length)) throw new Error(`subd: set "${k}" needs indices of cage points`);
+  }
+  return new Subd("subd", { cage }, undefined, levels, callerSrc());
+}
+
 /** Loads a STEP file, relative to the calling source file. Faces: face[i], in file order. */
 export function importStep(file: string): Solid {
   const src = callerSrc();

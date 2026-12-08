@@ -70,6 +70,7 @@ const dotTexture = (() => {
   return new THREE.CanvasTexture(c);
 })();
 const netPointMaterial = new THREE.PointsMaterial({ size: 10, sizeAttenuation: false, vertexColors: true, depthTest: false, transparent: true, map: dotTexture, alphaTest: 0.5 });
+const cagePointMaterial = new THREE.PointsMaterial({ color: 0x8a8f99, size: 7, sizeAttenuation: false, depthTest: false, transparent: true, map: dotTexture, alphaTest: 0.5 });
 const sketchPointMaterial = new THREE.PointsMaterial({ color: accent, size: 10, sizeAttenuation: false, depthTest: false, transparent: true, map: dotTexture, alphaTest: 0.5 });
 const NET_PX = 10; // how near the pointer a control point must be to grab it
 const flashMaterial = new THREE.MeshBasicMaterial({ color: accent, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide });
@@ -560,6 +561,18 @@ function meshedSheet(s) {
   g.setAttribute("position", new THREE.Float32BufferAttribute(lines, 3));
   group.add(new THREE.LineSegments(g, edgeMaterial));
   return group;
+}
+/** A subd's control cage over its sheet: its edges and points, which only the source moves. */
+function cageObjects({ points, edges }) {
+  const seg = [];
+  for (let i = 0; i < edges.length; i += 2) seg.push(...points.slice(3 * edges[i], 3 * edges[i] + 3), ...points.slice(3 * edges[i + 1], 3 * edges[i + 1] + 3));
+  const lg = new THREE.BufferGeometry();
+  lg.setAttribute("position", new THREE.Float32BufferAttribute(seg, 3));
+  const pg = new THREE.BufferGeometry();
+  pg.setAttribute("position", new THREE.Float32BufferAttribute(points, 3));
+  const lines = new THREE.LineSegments(lg, netLineMaterial), dots = new THREE.Points(pg, cagePointMaterial);
+  lines.renderOrder = dots.renderOrder = 5;
+  return [lines, dots];
 }
 /** Shows the net of the surface with this key, if the model still has it. Only a part file's own surfaces can be moved. */
 function openNet(key) {
@@ -1833,7 +1846,11 @@ function drawContext() {
 function peekObject(path, part, key) {
   const surfaces = part.info.surfaces ?? [];
   const i = surfaces.findIndex((s) => !s.net && peekId(path, s) === key);
-  if (i >= 0) return meshedSheet(part.sheets.find((s) => s.surface === i));
+  if (i >= 0) {
+    const sheet = meshedSheet(part.sheets.find((s) => s.surface === i));
+    if (surfaces[i].cage) sheet.add(...cageObjects(surfaces[i].cage));
+    return sheet;
+  }
   for (const owner of [...part.info.steps, ...surfaces]) {
     const sketch = owner.sketches?.find((s) => peekId(path, owner, s) === key);
     if (!sketch) continue;

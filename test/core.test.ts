@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   assembly, box, check, circle, closedSpline, cone, cylinder, edges, extrude, helix, importStep, knurl, loft, mate, minClearance, motion, multiSection, noCollision, offset, onEdge, onFace, outerTangent, part, path,
-  plane, polygon, port, project, railRevolve, railRevolveSurface, rect, revolute, revolve, roundedRect, sketch, slider, sphere, spine, surface, sweep, thicken, thread, world,
+  plane, polygon, port, project, railRevolve, railRevolveSurface, rect, revolute, revolve, roundedRect, sketch, slider, sphere, spine, subd, surface, sweep, thicken, thread, world,
 } from "../src/index.ts";
 import { build as buildModel, CadError, getKernel, type KeptFeature, type PartResult, type PartStore } from "../src/eval.ts";
 import type { Vec3 } from "../src/lang.ts";
@@ -1665,4 +1665,66 @@ test("an open curve offsets to a slot, edges project into a sketch, and an extru
   closeTo(pocket.volume, 2000 - 32, 1e-6);
   assert.ok(pocket.faces.some((f) => f.name === "pocket.side[0]") && pocket.faces.some((f) => f.name === "b.top"));
   await assert.rejects(fail(() => extrude(rect(4, 4), 2, plane([0, 0, 10]), { cut: b })), code("CUT_NO_EFFECT", /removed nothing/));
+});
+
+test("a subd cage thickens into a mesh body that takes booleans, an upTo extrude and moves, keeping names", async () => {
+  // A 3 x 3 grid of quads whose middle points are raised: a dome with its corners held.
+  const points: Vec3[] = [];
+  for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) points.push([i * 20 - 30, j * 20 - 30, i % 3 && j % 3 ? 20 : 0]);
+  const quads = [0, 1, 2].flatMap((j) => [0, 1, 2].map((i) => [j * 4 + i, j * 4 + i + 1, j * 4 + i + 5, j * 4 + i + 4]));
+  const skin = subd({ points, faces: { dome: quads } });
+  const shell = thicken(skin, -2).named("shell");
+  const post = extrude(circle(4), 40, plane([0, 0, -5]), { upTo: skin, offset: -1 }).named("post");
+  const p = await facesOf(shell.union(post).cut(cylinder(1.5, 60).named("hole").translate(0, 0, -10)).translate(5, 0, 0));
+  assert.deepEqual(p.faces.map((f) => f.id).sort(), ["hole.side", "post.bottom", "post.side", "shell.bottom.dome", "shell.top.dome", "shell.wall"]);
+  closeTo(p.bbox.min[0], -25, 1e-4);
+  closeTo(p.bbox.min[2], -5, 1e-4);
+  // The dome stays under its raised points, and the corners stay put.
+  assert.ok(p.bbox.max[2] > 5 && p.bbox.max[2] < 20, `top at ${p.bbox.max[2]}`);
+  // The post adds the column from its base up under the dome, which stands about 15 above it.
+  const alone = await facesOf(shell);
+  assert.ok(p.volume - alone.volume > Math.PI * 16 * 12 && p.volume - alone.volume < Math.PI * 16 * 25, `post ${p.volume - alone.volume}`);
+  await assert.rejects(facesOf(shell.fillet(1, edges.of("shell.wall"))), (e: CadError) => e.code === "MESH_BODY");
+  await assert.rejects(facesOf(extrude(circle(4), 40, plane([60, 0, -5]), { upTo: skin })), (e: CadError) => e.code === "BAD_SURFACE");
+  assert.throws(() => subd({ points, faces: { a: quads } }, { levels: 0 }), /levels/);
+});
+
+test("a subd's cage edits chain as steps, each on the one before, and name the faces they add", async () => {
+  // A flat 3 x 3 grid, its middle face a group of its own.
+  const points: Vec3[] = [];
+  for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) points.push([i * 20 - 30, j * 20 - 30, 0]);
+  const quad = (i: number, j: number) => [j * 4 + i, j * 4 + i + 1, j * 4 + i + 5, j * 4 + i + 4];
+  const rim = [0, 1, 2].flatMap((j) => [0, 1, 2].filter((i) => i !== 1 || j !== 1).map((i) => quad(i, j)));
+  const flat = subd({ points, faces: { rim, mid: [quad(1, 1)] } }).named("flat");
+  const boss = flat.extrude("mid", 10).named("boss").move("rim", [0, 0, -2]).named("sunk").crease("boss", "mid").named("sharp");
+  const built = await build(part("P", () => ({ solid: thicken(boss, -1).named("t"), surfaces: { boss } }))());
+  const p = built.model.parts[0]!;
+  assert.deepEqual(p.faces.map((f) => f.id).sort(), ["t.bottom.boss", "t.bottom.mid", "t.bottom.rim", "t.top.boss", "t.top.mid", "t.top.rim", "t.wall"]);
+  // The boss rises from the sunk rim; the steps list back to the first cage.
+  assert.ok(p.bbox.max[2] > 5 && p.bbox.min[2] < -2, `z ${p.bbox.min[2]} to ${p.bbox.max[2]}`);
+  const chain: string[] = [];
+  for (let s = p.surfaces!.find((x) => x.shown); s; s = s.from ? p.surfaces![s.from[0]!] : undefined) chain.push(`${s.op} ${s.name}`);
+  assert.deepEqual(chain, ["crease sharp", "move sunk", "extrude boss", "subd flat"]);
+  await assert.rejects(build(part("P", () => thicken(flat.move("nope", [0, 0, 1]), 1))()), (e: CadError) => e.code === "BAD_CAGE" && /rim, mid/.test(e.message));
+  // The shown surface carries its cage: the grid's points and its 24 edges.
+  const shown = p.surfaces!.find((x) => x.op === "subd")!;
+  assert.equal(shown.cage!.points.length, 48);
+  assert.equal(shown.cage!.edges.length, 48);
+});
+
+test("a cage edit takes named points, and fades out over its falloff from a border", async () => {
+  // A row of points along x, rising by a move of the set "row" that fades out from the point at x = -30.
+  const points: Vec3[] = [];
+  for (let j = 0; j < 2; j++) for (let i = 0; i < 7; i++) points.push([i * 10 - 30, j * 10, 0]);
+  const quads = [0, 1, 2, 3, 4, 5].map((i) => [i, i + 1, i + 8, i + 7]);
+  const flat = subd({ points, faces: { a: quads.slice(0, 1), b: quads.slice(1) }, sets: { row: [1, 2, 3, 4, 5, 6] } }, { levels: 1 });
+  const lifted = flat.move("row", [0, 0, 10], { falloff: 20, from: "a" });
+  const zOf = async (s: typeof flat) => (await build(part("P", () => ({ surfaces: { s } }))())).model.parts[0]!.surfaces![0]!.cage!.points;
+  const z = (await zOf(lifted)).filter((_, i) => i % 3 === 2);
+  // Points of "a", at x = -30 and -20, stay; x = -10 is halfway through the falloff, and x = 0 past it.
+  assert.deepEqual(z.slice(0, 7), [0, 0, 5, 10, 10, 10, 10]);
+  const half = (await zOf(flat.move("row", [0, 0, 10], { falloff: 40, from: "a" }))).filter((_, i) => i % 3 === 2);
+  closeTo(half[2]!, 10 * (0.25 * 0.25 * (3 - 0.5)), 1e-6);
+  assert.throws(() => flat.move("row", [0, 0, 1], { from: "a" }), /needs a falloff/);
+  await assert.rejects(build(part("P", () => thicken(flat.extrude("row", 1), 1))()), (e: CadError) => e.code === "BAD_CAGE");
 });

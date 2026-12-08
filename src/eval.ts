@@ -2,19 +2,24 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { BooleanOp, JoinType, OcctKernel, SweepMode, TransitionMode, type EvolutionData, type LabelTag, type ShapeHandle } from "occt-wasm";
+import { boolean as meshBoolean, brepOf, editCage, loadManifold, sheetTris, subdivide, sweepSheet, thickenSheet, transformTris, type Tris } from "./mesh.ts";
 import { netCoords } from "./net.ts";
 import type { Profiler } from "./profile.ts";
 import { blendSections, FIT, fitCurve, fitGrid, meet, Track, type SectionSurface, type Support } from "./sections.ts";
 import { interpolatePeriodic, interpolateWithTangents, reversed, smoothPieces, type Nurbs } from "./spline.ts";
 import {
   BODY, EdgeSel, Instance, isWorld, MultiSection, NetSurface, originOf, RailRevolveSurface, sketchSrc, Solid, Spine, SurfaceOp, world,
-  EASES, type CheckDef, type Ease, type EdgeRef, type FaceRef, type Helix, type JointDef, type KnurlPattern, type MateDef, type MotionDef, type OpenProfile, type Plane, type PortDef, type PortRef, type Profile, type Query, type Segment, type Src, Surface, type Vec3,
+  Subd, EASES, type Cage, type CheckDef, type Ease, type EdgeRef, type FaceRef, type Helix, type JointDef, type KnurlPattern, type MateDef, type MotionDef, type OpenProfile, type Plane, type PortDef, type PortRef, type Profile, type Query, type Segment, type Src, Surface, type Vec3,
 } from "./lang.ts";
 
 const HASH_BOUND = 2147483647;
 /** The display mesh's tolerances, in mm and radians; volumes are measured on it too. */
 const MESH = { linearDeflection: 0.05, angularDeflection: 0.3 };
 const DEG = Math.PI / 180;
+/** Tolerances for meshing a solid into a mesh body's boolean: finer than the display, so a hole stays round. */
+const FINE = { linearDeflection: 0.01, angularDeflection: 0.1 };
+/** Features that take a mesh body; booleans and extrude's cut take one through Manifold. */
+const MESH_FEATURES = new Set(["fillet", "chamfer", "shell", "offset", "emboss", "split", "translate", "rotate", "mirror", "scale"]);
 const vec = (v: readonly number[]) => ({ x: v[0]!, y: v[1]!, z: v[2]! });
 const tuple = (v: { x: number; y: number; z: number }): Vec3 => [v.x, v.y, v.z];
 const add = (a: Vec3, b: Vec3): Vec3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
@@ -51,7 +56,7 @@ export interface SketchInfo {
 export interface SurfaceInfo {
   name: string;
   /** The function that made it. */
-  op: "surface" | "multiSection" | "railRevolveSurface" | "cut" | "trim" | "union" | "fillet" | "mirror";
+  op: "surface" | "multiSection" | "railRevolveSurface" | "cut" | "trim" | "union" | "fillet" | "mirror" | "subd" | "move" | "scale" | "extrude" | "crease";
   sketches?: SketchInfo[];
   src: Src;
   /** Absent, with degree and editable, for a surface of several faces; it has a mesh in its part's `sheets`. */
@@ -65,6 +70,8 @@ export interface SurfaceInfo {
   from?: number[];
   /** For a cut, the ids of its tool solids' steps. */
   tools?: number[];
+  /** For a subd, its control cage after this step: points as x, y, z runs, and edges as point index pairs. */
+  cage?: { points: number[]; edges: number[] };
   /** Per point, whether the app can move it: its numbers are written as numbers in the call. */
   editable?: boolean[][];
 }
@@ -239,6 +246,8 @@ interface Tag {
 interface Evaluated {
   shape: ShapeHandle;
   tags: Map<number, Tag>;
+  /** A mesh body: faces that carry only a triangulation, which booleans take to Manifold. */
+  mesh?: boolean;
 }
 /** Faces by name, as a solid or a surface has them, and a trimmed surface's open edges by the tool face that cut them. */
 interface Named {
@@ -277,7 +286,20 @@ export interface FeatureStore {
 
 let kernelPromise: Promise<OcctKernel> | undefined;
 export function getKernel() {
-  return (kernelPromise ??= OcctKernel.init());
+  return (kernelPromise ??= OcctKernel.init().then((k) => {
+    // The kernel's box needs curves or surfaces, which a mesh body's faces lack; its box is its triangles'.
+    const box = k.getBoundingBox.bind(k);
+    k.getBoundingBox = ((s: ShapeHandle, ...rest: unknown[]) => {
+      if (!k.getSubShapes(s, "face").length || k.getSubShapes(s, "edge").length) return (box as (...a: unknown[]) => ReturnType<typeof box>)(s, ...rest);
+      const p = k.meshShape(s, MESH).positions, b = { xmin: Infinity, ymin: Infinity, zmin: Infinity, xmax: -Infinity, ymax: -Infinity, zmax: -Infinity };
+      for (let i = 0; i < p.length; i += 3) {
+        b.xmin = Math.min(b.xmin, p[i]!), b.ymin = Math.min(b.ymin, p[i + 1]!), b.zmin = Math.min(b.zmin, p[i + 2]!);
+        b.xmax = Math.max(b.xmax, p[i]!), b.ymax = Math.max(b.ymax, p[i + 1]!), b.zmax = Math.max(b.zmax, p[i + 2]!);
+      }
+      return b;
+    }) as typeof k.getBoundingBox;
+    return k;
+  }));
 }
 
 // --- Graph evaluation -------------------------------------------------------
@@ -387,7 +409,7 @@ class Evaluator {
         const { name, from, body } = kept.faces[i]!;
         return [this.hash(f), { name, node: nodes.get(from) ?? n, ...(body && { body }) }];
       }));
-      return { shape, tags, feature: kept };
+      return { shape, tags, feature: kept, ...(fs.length && !this.k.getSubShapes(shape, "edge").length && { mesh: true }) };
     } catch {
       return undefined; // a damaged file is rebuilt
     }
@@ -1359,6 +1381,7 @@ class Evaluator {
 
   /** A surface as the kernel uses it: a face, or a shell of faces for a rail revolve. */
   surfaceShape(surface: Surface): ShapeHandle {
+    if (surface instanceof Subd) return this.subdShape(surface);
     if (surface instanceof SurfaceOp) return this.surfaceOf(surface).shape;
     return surface instanceof RailRevolveSurface ? this.railSheet(surface).shape : this.netFace(surface);
   }
@@ -2277,6 +2300,151 @@ class Evaluator {
    * surface, each face of it swept back against the extrude direction dir. The surface must stop the whole profile: a
    * wall left where it does not reach is an error. Faces on the prism keep its names, and faces on the surface take the far cap's.
    */
+  // --- Mesh bodies ----------------------------------------------------------
+
+  /** Each tag's number in the meshes Manifold takes, so a triangle's face ID names it. */
+  readonly meshTags: Tag[] = [];
+  readonly meshTagIds = new Map<Tag, number>();
+  readonly subdSheets = new Map<Subd, ReturnType<typeof subdivide>>();
+
+  tagId(t: Tag) {
+    let id = this.meshTagIds.get(t);
+    if (id === undefined) this.meshTagIds.set(t, (id = this.meshTags.push(t) - 1));
+    return id;
+  }
+
+  readonly cages = new Map<Subd, Cage>();
+  /** The cage after a subd's edits, each made on the one before. */
+  cageOf(s: Subd): Cage {
+    let c = this.cages.get(s);
+    if (!c) {
+      const a = s.args as any;
+      try {
+        c = s.op === "subd" ? a.cage as Cage : editCage(this.cageOf(s.base!), s.op, a, s.name ?? s.op);
+      } catch (e) {
+        if (e instanceof CadError) throw e;
+        throw new CadError("BAD_CAGE", e instanceof Error ? e.message : String(e), s.src, "Select faces by their group names, as the message lists them.");
+      }
+      this.cages.set(s, c);
+    }
+    return c;
+  }
+
+  sheetOf(_n: Solid | undefined, s: Subd) {
+    let sheet = this.subdSheets.get(s);
+    if (!sheet) {
+      const c = this.cageOf(s);
+      try {
+        sheet = subdivide(c, s.levels);
+      } catch (e) {
+        throw new CadError("BAD_CAGE", e instanceof Error ? e.message : String(e), s.src, "Each cage edge needs one or two faces, and faces need three or more points.");
+      }
+      this.subdSheets.set(s, sheet);
+    }
+    return sheet;
+  }
+
+  /** A subd's sheet as a shell of faces that carry only triangles, one per cage group. */
+  subdShape(s: Subd): ShapeHandle {
+    return this.k.fromBREP(brepOf(sheetTris(this.sheetOf(undefined, s)), this.sheetOf(undefined, s).names.map((_, i) => i), true).text);
+  }
+
+  /** A solid as triangles for Manifold, each triangle's group the number of its face's tag. */
+  trisOf(e: Evaluated): Tris {
+    const m = this.k.meshShape(e.shape, e.mesh ? MESH : FINE);
+    const group = new Uint32Array(m.indices.length / 3);
+    const g = m.faceGroups ?? new Int32Array();
+    for (let i = 0; i < g.length; i += 3) {
+      const t = e.tags.get(g[i + 2]!);
+      if (!t) throw new Error("a face has no name");
+      group.fill(this.tagId(t), g[i]! / 3, (g[i]! + g[i + 1]!) / 3);
+    }
+    return { pos: m.positions, tri: Uint32Array.from(m.indices), group };
+  }
+
+  /** A mesh body from triangles: a face per tag, carrying only its triangles. */
+  meshSolid(n: Solid, t: Tris): Evaluated {
+    if (!t.tri.length) throw new CadError("EMPTY_RESULT", `${n.op} "${n.name}" left nothing`, n.src, hintFor(n));
+    const { text, faces } = brepOf(t, [...new Set(t.group)].sort((a, b) => a - b));
+    const shape = this.k.fromBREP(text);
+    const tags = new Map(this.faces(shape).map((f, i): [number, Tag] => [this.hash(f), this.meshTags[faces[i]!]!]));
+    return { shape, tags, mesh: true };
+  }
+
+  /** A mesh body run through Manifold: a boolean of it, kept, if t is given, to the tags with these names. */
+  manifold(n: Solid, f: () => Tris): Tris {
+    try {
+      return f();
+    } catch (e) {
+      if (e instanceof CadError) throw e;
+      throw new CadError("BAD_SHAPE", `${n.op} "${n.name}": ${e instanceof Error ? e.message : String(e)}`, n.src,
+        "A mesh body must be closed and must not cross itself. Thicken less than the cage's tightest bend.");
+    }
+  }
+
+  /** thicken of a subd: the subdivided sheet and its offset along the point normals, joined by a wall. */
+  subdSolid(n: Solid, s: Subd, thickness: number): Evaluated {
+    const t = thickenSheet(this.sheetOf(n, s), thickness);
+    const ids = t.names.map((name) => this.tagId({ name: `${n.name}.${name}`, node: n }));
+    const tris = { ...t, group: t.group.map((g) => ids[g]!) };
+    // Manifold checks it is closed and gives it the orientation booleans need.
+    return this.meshSolid(n, this.manifold(n, () => meshBoolean("union", [tris])));
+  }
+
+  meshOp(n: Solid, op: "cut" | "union" | "intersect", inputs: Evaluated[]): Evaluated {
+    const r = this.meshSolid(n, this.manifold(n, () => meshBoolean(op, inputs.map((i) => this.trisOf(i)))));
+    const kept = new Set(inputs[0]!.tags.values());
+    if (op === "cut" && [...r.tags.values()].every((t) => kept.has(t))) throw new CadError("CUT_NO_EFFECT", "cut removed nothing", n.src, "Check that the tools overlap the body.");
+    return r;
+  }
+
+  /** The prism up to the subd moved offset along its normal: the part of it behind that sheet along dir. */
+  upToSubd(n: Solid, prism: Evaluated, s: Subd, offset: number, [, far]: [string, string], dir: Vec3): Evaluated {
+    const sheet = this.sheetOf(n, s), b = this.k.getBoundingBox(prism.shape);
+    const reach = 2 * Math.hypot(b.xmax - b.xmin, b.ymax - b.ymin, b.zmax - b.zmin)
+      + 2 * Math.max(...sheet.points.map((p) => Math.hypot(p[0] - b.xmin, p[1] - b.ymin, p[2] - b.zmin)));
+    const before = sweepSheet(sheet, offset, dir, reach);
+    const farTag = [...prism.tags.values()].find((t) => t.name === `${n.name}.${far}`) ?? { name: `${n.name}.${far}`, node: n };
+    const marks = [{ name: `${n.name}.${far}`, node: n }, { name: `${n.name}.(behind)`, node: n }, { name: `${n.name}.(beside)`, node: n }];
+    const ids = marks.map((m) => this.tagId(m));
+    const r = this.manifold(n, () => meshBoolean("intersect", [this.trisOf(prism), { ...before, group: before.group.map((g) => ids[g]!) }]));
+    const fail = (msg: string, hint = "Make height reach past the surface wherever the surface lies over the profile.") => new CadError("BAD_SURFACE", msg, n.src, hint);
+    if (!r.tri.length) throw fail("no part of the extrude lies before the upTo surface");
+    const farId = this.meshTagIds.get(farTag);
+    if (farId !== undefined && r.group.includes(farId)) throw fail("the extrude stops short of the upTo surface");
+    if (r.group.includes(ids[1]!) || r.group.includes(ids[2]!)) {
+      throw fail(`the upTo surface${offset ? ", moved by the offset," : ""} does not stop the whole profile`, "Keep the profile within the surface seen along the extrude, or extend the cage.");
+    }
+    const to = this.tagId(farTag);
+    return this.meshSolid(n, { ...r, group: r.group.map((g) => (g === ids[0] ? to : g)) });
+  }
+
+  /** Moves or scales a mesh body; other features cannot take one. */
+  meshFeature(n: Solid, first: Evaluated, a: any): Evaluated {
+    let m: number[];
+    if (n.op === "translate") m = [1, 0, 0, a.x, 0, 1, 0, a.y, 0, 0, 1, a.z];
+    else if (n.op === "scale") {
+      const o: Vec3 = a.origin;
+      m = [a.sx, 0, 0, o[0] * (1 - a.sx), 0, a.sy, 0, o[1] * (1 - a.sy), 0, 0, a.sz, o[2] * (1 - a.sz)];
+    } else if (n.op === "rotate" || n.op === "mirror") {
+      const u = norm(n.op === "rotate" ? a.axis : a.normal), o: Vec3 = n.op === "rotate" ? a.origin : a.point;
+      let r: number[];
+      if (n.op === "mirror") r = [0, 1, 2].flatMap((i) => [0, 1, 2].map((j) => (i === j ? 1 : 0) - 2 * u[i]! * u[j]!));
+      else {
+        const c = Math.cos(a.degrees * DEG), s = Math.sin(a.degrees * DEG), [x, y, z] = u;
+        r = [c + x * x * (1 - c), x * y * (1 - c) - z * s, x * z * (1 - c) + y * s,
+          y * x * (1 - c) + z * s, c + y * y * (1 - c), y * z * (1 - c) - x * s,
+          z * x * (1 - c) - y * s, z * y * (1 - c) + x * s, c + z * z * (1 - c)];
+      }
+      const t = [0, 1, 2].map((i) => o[i]! - (r[3 * i]! * o[0] + r[3 * i + 1]! * o[1] + r[3 * i + 2]! * o[2]));
+      m = [r[0]!, r[1]!, r[2]!, t[0]!, r[3]!, r[4]!, r[5]!, t[1]!, r[6]!, r[7]!, r[8]!, t[2]!];
+    } else {
+      throw new CadError("MESH_BODY", `${n.op} cannot take a mesh body`, n.src,
+        "A mesh body from subd takes booleans, translate, rotate, mirror and scale. Fillet or shape the solid tools before they meet it.");
+    }
+    return this.meshSolid(n, transformTris(this.trisOf(first), m));
+  }
+
   upTo(n: Solid, prism: Evaluated, s: Surface, offset: number, [, far]: [string, string], dir: Vec3): Evaluated {
     const k = this.k;
     let faces: ShapeHandle[];
@@ -2463,6 +2631,7 @@ class Evaluator {
   apply(n: Solid, inputs: Evaluated[]): Evaluated {
     const k = this.k, a = n.args as any;
     const first = inputs[0]!;
+    if (first?.mesh && MESH_FEATURES.has(n.op)) return this.meshFeature(n, first, a);
     switch (n.op) {
       // Named as built on XY, then moved onto their plane.
       case "box":
@@ -2484,8 +2653,11 @@ class Evaluator {
         const on = this.sketchPlane(n, a.on);
         const prism = this.onPlane(n, this.swept(n, a.profile, caps, (f) =>
           k.extrudeWithHistory(f, 0, 0, a.height, [], HASH_BOUND)), on);
-        const made = a.surface ? this.upTo(n, prism, a.surface, a.offset, caps, scale(norm(on?.z ?? [0, 0, 1]), Math.sign(a.height))) : prism;
-        return a.cut ? this.boolean(n, "cut", [first, made]) : made;
+        const dir = scale(norm(on?.z ?? [0, 0, 1]), Math.sign(a.height));
+        const made = a.surface instanceof Subd ? this.upToSubd(n, prism, a.surface, a.offset, caps, dir)
+          : a.surface ? this.upTo(n, prism, a.surface, a.offset, caps, dir) : prism;
+        if (!a.cut) return made;
+        return first.mesh || made.mesh ? this.meshOp(n, "cut", [first, made]) : this.boolean(n, "cut", [first, made]);
       }
       case "revolve":
         return this.onPlane(n, this.swept(n, a.profile, ["start", "end"], (f) =>
@@ -2497,7 +2669,7 @@ class Evaluator {
       case "loft":
         return this.loft(n, a.sections, a.ruled);
       case "thicken":
-        return this.thicken(n, a.surface, a.thickness);
+        return a.surface instanceof Subd ? this.subdSolid(n, a.surface, a.thickness) : this.thicken(n, a.surface, a.thickness);
       case "importStep": {
         if (!existsSync(a.path)) {
           throw new CadError("STEP_NOT_FOUND", `No STEP file at ${a.path}`, n.src, "The path is relative to the source file that calls importStep.");
@@ -2519,7 +2691,7 @@ class Evaluator {
       case "cut":
       case "union":
       case "intersect":
-        return this.boolean(n, n.op, inputs);
+        return inputs.some((i) => i.mesh) ? this.meshOp(n, n.op, inputs) : this.boolean(n, n.op, inputs);
       case "fillet":
       case "chamfer": {
         const solid = this.singleSolid(n, first);
@@ -3468,6 +3640,8 @@ function placeMesh(m: MeshData, mat: Mat, path: string): MeshData {
 const CIRCLE_STEP = Math.PI / 36; // polyline step along an arc, 5 degrees
 const CURVE_SAMPLES = 32; // polyline points along any other curve
 function faceGeomOf(k: OcctKernel, f: ShapeHandle): FaceGeom {
+  // A mesh body's face has only triangles.
+  if (k.surfaceType(f) === "other" && !k.getSubShapes(f, "edge").length) return { kind: "mesh" };
   const s = k.surfaceData(f);
   if (s.kind === "plane") return { kind: s.kind, origin: tuple(s.location), normal: tuple(s.normal) };
   if (s.kind === "cylinder" || s.kind === "sphere") {
@@ -3573,7 +3747,8 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
   const measured = meshFaces(k, shape);
   const faces: FaceInfo[] = ev.faces(shape).map((f, i) => {
     // An exact area takes long only on a spline face.
-    const h = ev.hash(f), kind = k.surfaceType(f), m = ["bspline", "bezier", "offset"].includes(kind) ? measured.get(h) : undefined;
+    const own = k.surfaceType(f), kind = own === "other" && !k.getSubShapes(f, "edge").length ? "mesh" : own;
+    const h = ev.hash(f), m = ["bspline", "bezier", "offset", "mesh"].includes(kind) ? measured.get(h) : undefined;
     faceIndex.set(h, i);
     const t = tags.get(h)!;
     const n = (seen.get(t.name) ?? 0) + 1;
@@ -3622,6 +3797,7 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
   for (const n of visit) if (n.args.surface instanceof Surface && !found.has(n.args.surface)) found.set(n.args.surface, undefined);
   // Then those a cut or union is made from, so the tree can show how a sheet was built.
   for (const f of found.keys()) {
+    if (f instanceof Subd && f.base && !found.has(f.base)) found.set(f.base, undefined);
     if (!(f instanceof SurfaceOp)) continue;
     for (const g of [f.base, ...f.with]) if (g instanceof Surface && !found.has(g)) found.set(g, undefined);
   }
@@ -3645,13 +3821,29 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
   const surfaces: SurfaceInfo[] = [...found].map(([f, key], i) => {
     const info = {
       name: f.name ?? key ?? `surface${++unnamed}`,
-      op: f instanceof SurfaceOp ? f.op : f instanceof RailRevolveSurface ? "railRevolveSurface" as const : f instanceof MultiSection ? "multiSection" as const : "surface" as const,
+      op: f instanceof SurfaceOp || f instanceof Subd ? f.op : f instanceof RailRevolveSurface ? "railRevolveSurface" as const : f instanceof MultiSection ? "multiSection" as const : "surface" as const,
       src: f.src, shown: key !== undefined, ...sketchInfo(f),
       ...(f instanceof SurfaceOp && {
         from: [f.base, ...f.with].filter((g) => g instanceof Surface).map((g) => surfaceList.indexOf(g as Surface)),
         ...(f.op === "cut" && { tools: f.with.filter((g) => g instanceof Solid).map((g) => (g as Solid).id) }),
       }),
+      ...(f instanceof Subd && f.base && { from: [surfaceList.indexOf(f.base)] }),
     };
+    if (f instanceof Subd) {
+      const c = ev.cageOf(f), seen = new Set<string>(), edges: number[] = [];
+      for (const fs of Object.values(c.faces)) {
+        for (const g of fs) {
+          g.forEach((a, j) => {
+            const b = g[(j + 1) % g.length]!, key = a < b ? `${a},${b}` : `${b},${a}`;
+            if (!seen.has(key)) seen.add(key), edges.push(a, b);
+          });
+        }
+      }
+      Object.assign(info, { cage: { points: c.points.flat().map(round), edges } });
+      const { positions, normals, indices } = toMesh(k, ev.subdShape(f), "", () => -1);
+      sheets.push({ surface: i, positions, normals, indices, edges: [] });
+      return info;
+    }
     if (f instanceof RailRevolveSurface || f instanceof SurfaceOp) {
       const sheet = ev.surfaceShape(f), { positions, normals, indices } = toMesh(k, sheet, "", () => -1);
       sheets.push({ surface: i, positions, normals, indices, edges: edgesOf(k, sheet, true).map((e) => e.points) });
@@ -3710,6 +3902,7 @@ export async function build(
 ): Promise<BuildOutput> {
   const prof = opts.profile;
   const raw = await getKernel();
+  await loadManifold();
   const k = prof ? prof.kernel(raw) : raw;
   const ev = new Evaluator(k);
   ev.prof = prof;
