@@ -258,7 +258,7 @@
 - an assembly of two or more parts gets an `Assembly` row first, which plays its sequence once over the view's pose: parts not in yet are hidden, and each in turn slides 0.6 s into place from a few of its own sizes away, at least a quarter of the model's diagonal, 0.8 s per part; it ends on the whole model
 - the assembly plays like a motion: one plays at a time, and anything that stops a motion, previewing a feature step, or pressing it again stops it and shows the whole model; it starts by clearing the picks
 - the viewer's pose stays with its tab through rebuilds; a message carries the joints moved away from the source
-- while the tab on screen builds, the view says so, the same for a first build and a rebuild over the kept model
+- while the tab on screen builds, the view says so with a bar of the share of its features and meshes done, the same for a first build and a rebuild over the kept model; the build sends its count over an IPC channel, and the bar slides until the count arrives; an empty view keeps it full until the model is drawn
 - a tab's first build fits the camera to the model; a rebuild keeps the camera unless the model's bounds change, then fits again keeping the view direction
 - drag orbits; right drag or shift-drag pans; on a trackpad two-finger scroll pans and pinch zooms, and a mouse wheel zooms
 - a view cube in the corner turns with the camera and shows the world axes; side labels read upright with +Z up, top and bottom with +Y up, and the camera matches; clicking a face, named like `render`'s views, an edge or a corner turns the camera to look from that side, keeping target and distance

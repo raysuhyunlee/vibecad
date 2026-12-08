@@ -285,12 +285,15 @@ export async function serve(o: {
       return;
     }
     const args = [CLI, "build", file, "--steps"];
-    const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "ignore"] });
+    const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "ignore", "ipc"] });
     building = child;
     buildingFile = file;
     emit({ type: "entry", ...entryState() }); // the viewer shows the build running
+    child.on("message", (m: { done: number; total: number }) => {
+      if (building === child) emit({ type: "progress", file, done: m.done, total: m.total });
+    });
     let out = "";
-    child.stdout.on("data", (d) => (out += d));
+    child.stdout!.on("data", (d) => (out += d));
     child.on("close", () => {
       // The server forgets a build before it stops one; a build stopped by its own timeout still reports.
       if (building !== child) return;

@@ -134,7 +134,10 @@
           <span>This file is empty. Add a photo or sketch to model it, or describe the part in the chat.</span>
           <button id="empty-photo" class="button primary"><svg><use href="#i-plus"/></svg>Add photo or sketch</button>
         </div>
-        <span id="empty-text" hidden></span>
+        <div id="empty-text" hidden>
+          <span id="empty-label"></span>
+          <div id="build-progress" role="progressbar" aria-label="Build progress" aria-valuemin="0" aria-valuemax="100" hidden><div></div></div>
+        </div>
       </div>
       <canvas id="gizmo" aria-label="View cube"></canvas>
       <div id="measure" aria-live="polite" hidden></div>

@@ -99,6 +99,7 @@ let opened = { root: null, entry: null, files: [], truncated: false, tabs: [] };
 const views = new Map(); // open file -> its kept build: { world, model, parts, stepMeshes, version }
 const keptByTab = new Map(); // open file -> what outlives its build: { refs, nextRef, draft, pose, camera }
 let buildPending = false; // the tab on screen is building
+let drawing = 0; // loads of a build into an empty view
 let loadToken = 0;
 const collapsed = new Set();
 const LAST_OPENED = "vibecad.lastOpened";
@@ -177,7 +178,24 @@ function disposeTree(o) {
   o.traverse((c) => c.geometry?.dispose());
 }
 
+/** Loads and draws the tab's build. An empty view keeps "Building..." with a full bar until the model shows. */
 async function loadModel() {
+  const empty = parts.size === 0;
+  if (empty) {
+    drawing++;
+    showProgress(true, 1, 1);
+    renderEmpty();
+  }
+  try {
+    await drawModel();
+  } finally {
+    if (empty && --drawing === 0) {
+      if (!buildPending) showProgress(false);
+      renderEmpty();
+    }
+  }
+}
+async function drawModel() {
   const file = opened.entry;
   const token = ++loadToken;
   const res = await fetch(`/model?file=${encodeURIComponent(file)}`);
@@ -2241,12 +2259,21 @@ function renderTree() {
   if (opened.truncated) rows.push(note(`Showing the first ${opened.files.length} files`));
   $("tree").replaceChildren(...rows);
 }
+/** The bar under "Building..." while the file on screen builds: sliding until its features are counted. */
+function showProgress(on, done, total) {
+  const bar = $("build-progress");
+  bar.hidden = !on;
+  const value = on && total ? Math.round((100 * done) / total) : undefined;
+  if (value === undefined) bar.removeAttribute("aria-valuenow");
+  else bar.setAttribute("aria-valuenow", String(value));
+  bar.firstElementChild.style.width = value === undefined ? "" : `${value}%`;
+}
 function renderEmpty() {
   const blank = !!opened.tabs.find((t) => t.file === opened.entry)?.empty && view === "model";
-  const text = !opened.root || blank ? "" : !opened.entry ? "Create or select a file" : buildPending ? "Building..." : "";
+  const text = !opened.root || blank ? "" : !opened.entry ? "Create or select a file" : buildPending || drawing ? "Building..." : "";
   $("open-first").hidden = !!opened.root;
   $("empty-file").hidden = !blank;
-  $("empty-text").textContent = text;
+  $("empty-label").textContent = text;
   $("empty-text").hidden = !text;
   $("empty").hidden = !!opened.root && !text && !blank;
 }
@@ -2320,7 +2347,9 @@ function applyEntry(e) {
   for (const file of [...keptByTab.keys()]) {
     if (!e.tabs.some((t) => t.file === file)) keptByTab.delete(file);
   }
-  buildPending = !!e.entry && e.building === e.entry;
+  const pending = !!e.entry && e.building === e.entry;
+  if (pending !== buildPending) showProgress(pending || drawing > 0, drawing ? 1 : undefined, drawing ? 1 : undefined);
+  buildPending = pending;
   if (photo.name && photo.doc?.entry !== e.entry) closePhoto(); // an image belongs to its file
   if (!photo.name && e.entry !== shownEntry) view = "model";
   shownEntry = e.entry;
@@ -3450,6 +3479,8 @@ events.onmessage = (ev) => {
     }
   } else if (e.type === "entry") {
     applyEntry(e);
+  } else if (e.type === "progress") {
+    if (buildPending && e.file === opened.entry) showProgress(true, e.done, e.total);
   } else if (e.type === "files") {
     opened = { ...opened, files: e.files, truncated: e.truncated };
     renderTree();

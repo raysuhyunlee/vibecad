@@ -420,7 +420,10 @@ async function main() {
     return;
   }
   watchdog(Number(process.env.VIBECAD_BUILD_TIMEOUT) || 60);
-  const { out, root, file } = await buildEntry(entry, { stepMeshes: !!o.steps, pose, sweeps: cmd === "test" });
+  // The app starts a build with a channel and shows its progress. The channel must not keep the build alive.
+  process.channel?.unref();
+  const progress = process.send && ((done: number, total: number) => process.send!({ done, total }));
+  const { out, root, file } = await buildEntry(entry, { stepMeshes: !!o.steps, pose, sweeps: cmd === "test", ...(progress && { progress }) });
   const k = await getKernel();
 
   switch (cmd) {

@@ -344,6 +344,8 @@ class Evaluator {
   store: FeatureStore | undefined;
   /** Times each feature when set. */
   prof: Profiler | undefined;
+  /** Told of each feature once evaluated, or loaded with its inputs from the store. */
+  onDone: ((n: Solid, kept: boolean) => void) | undefined;
   readonly keys = new Map<Solid, string>();
   readonly sectionNets = new Map<Surface, SectionSurface>();
   readonly sheets = new Map<Surface, Sheet>();
@@ -367,6 +369,7 @@ class Evaluator {
     if (kept) {
       this.store!.put(key, kept.feature);
       this.memo.set(n, kept);
+      this.onDone?.(n, true);
       return kept;
     }
     const inputs = n.inputs.map((i) => this.eval(i));
@@ -380,6 +383,7 @@ class Evaluator {
     }
     if (key) this.save(key, r);
     this.memo.set(n, r);
+    this.onDone?.(n, false);
     return r;
   }
 
@@ -4075,7 +4079,8 @@ export interface PartStore {
   features?(inst: Instance): FeatureStore | undefined;
 }
 
-function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild {
+/** `meshed` is told when the part's mesh is done, with no feature, and when each feature's step mesh is. */
+function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean, meshed?: (n?: Solid) => void): PartBuild {
   const k = ev.k;
   const given = Object.entries(inst.bodies!);
   // A body imported as several STEP solids becomes a body per solid, named after its STEP instance.
@@ -4097,6 +4102,7 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
   const shape = evaluated.length === 1 ? evaluated[0]!.shape : k.makeCompound(evaluated.map((e) => e.shape));
   const tags = new Map(evaluated.flatMap((e) => [...e.tags]));
   const { faces, faceGeom, mesh } = partFaces(k, ev, shape, tags);
+  meshed?.();
 
   const steps: StepInfo[] = [];
   const stepMeshes = new Map<number, MeshData>();
@@ -4119,7 +4125,10 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
       ...(n.op === "rotate" && { move: { origin: a.origin, axis: a.axis, degrees: a.degrees } }),
     });
     own.push(n.id);
-    if (withSteps) stepMeshes.set(n.id, toMesh(k, r.shape, "", () => -1));
+    if (withSteps) {
+      stepMeshes.set(n.id, toMesh(k, r.shape, "", () => -1));
+      meshed?.(n);
+    }
   };
   const bodies: BodyInfo[] = split.flatMap(({ solid, pieces }) => {
     own = [];
@@ -4233,7 +4242,11 @@ function hashOf(parts: PartResult[], meshes: MeshData[]) {
 
 export async function build(
   root: Instance,
-  opts: { stepMeshes?: boolean; pose?: Record<string, number>; sweeps?: boolean; store?: PartStore; profile?: Profiler } = {},
+  opts: {
+    stepMeshes?: boolean; pose?: Record<string, number>; sweeps?: boolean; store?: PartStore; profile?: Profiler;
+    /** Told how many of the features to build are done, as they finish. */
+    progress?: (done: number, total: number) => void;
+  } = {},
 ): Promise<BuildOutput> {
   const prof = opts.profile;
   const raw = await getKernel();
@@ -4316,13 +4329,47 @@ function buildWith(k: OcctKernel, ev: Evaluator, root: Instance, opts: NonNullab
   // Each instance is built once, however often it is placed, and only when the store has no fresh build of it.
   const own = new Map<Instance, PartBuild>();
   const withSteps = !!opts.stepMeshes;
+  const kept = new Map<Instance, PartBuild | undefined>();
+  for (const leaf of leaves) {
+    const origin = originOf(leaf.inst);
+    if (!kept.has(origin)) kept.set(origin, opts.store?.get(origin, withSteps));
+  }
+  // Progress counts the features of the parts to build, then their meshes: one per part, and one per feature's step.
+  // A feature loaded from the store brings its inputs.
+  const pending = new Set<Solid>();
+  const reach = (n: Solid, into: (n: Solid) => void, seen = new Set<Solid>()) => {
+    if (seen.has(n)) return;
+    seen.add(n);
+    into(n);
+    n.inputs.forEach((i) => reach(i, into, seen));
+  };
+  let partsLeft = 0;
+  for (const [origin, b] of kept) {
+    if (b) continue;
+    partsLeft++;
+    for (const s of Object.values(origin.bodies ?? {})) reach(s, (n) => pending.add(n));
+  }
+  const unmeshed = new Set(withSteps ? pending : []);
+  const total = pending.size + unmeshed.size + partsLeft;
+  const left = () => pending.size + unmeshed.size + partsLeft;
+  let report: ((change: () => void) => void) | undefined;
+  if (opts.progress && total) {
+    opts.progress(0, total);
+    report = (change) => {
+      const before = left();
+      change();
+      if (left() !== before) opts.progress!(total - left(), total);
+    };
+    ev.onDone = (n, fromStore) => report!(() => (fromStore ? reach(n, (m) => pending.delete(m)) : pending.delete(n)));
+  }
+  const meshed = report && ((n?: Solid) => report!(() => (n ? unmeshed.delete(n) : partsLeft--)));
   for (const leaf of leaves) {
     const origin = originOf(leaf.inst);
     if (own.has(origin)) continue;
-    let b = opts.store?.get(origin, withSteps);
+    let b = kept.get(origin);
     if (!b) {
       ev.store = opts.store?.features?.(origin);
-      b = ev.prof ? ev.prof.run({ kind: "part", name: origin.typeName }, () => evalPart(ev, origin, withSteps)) : evalPart(ev, origin, withSteps);
+      b = ev.prof ? ev.prof.run({ kind: "part", name: origin.typeName }, () => evalPart(ev, origin, withSteps, meshed)) : evalPart(ev, origin, withSteps, meshed);
       if (opts.store) {
         const solo = tree(origin, "");
         const checks = origin.checks.length ? checksOf(solo, () => b!.shape, new Map()) : [];

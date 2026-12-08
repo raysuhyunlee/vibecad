@@ -290,6 +290,11 @@ button { font: inherit; color: inherit; }
   white-space: nowrap;
   pointer-events: none;
 }
+#build-progress { width: 160px; height: 4px; border-radius: 2px; background: var(--hover); overflow: hidden; }
+#build-progress div { height: 100%; background: var(--accent); transition: width .2s; }
+/* Before the build knows its features, a short bar slides across. */
+#build-progress:not([aria-valuenow]) div { width: 30%; animation: build-slide 1.2s ease-in-out infinite; }
+@keyframes build-slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
 #banner {
   position: absolute;
   z-index: 3;
@@ -311,7 +316,7 @@ button { font: inherit; color: inherit; }
   pointer-events: none;
 }
 #empty button { pointer-events: auto; }
-#empty-text { padding: var(--s2) var(--s3); border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+#empty-text { display: flex; flex-direction: column; align-items: center; gap: var(--s2); padding: var(--s2) var(--s3); border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
 #parts {
   position: absolute;
   top: var(--s3);
