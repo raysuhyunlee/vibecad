@@ -131,6 +131,42 @@ function geometryOf(m) {
   g.setIndex(new THREE.BufferAttribute(decode(m.indices, Uint32Array), 1));
   return g;
 }
+/**
+ * Lines where two of a part's faces meet, smooth or not, and along open edges: faces keep their own copies of shared
+ * points, so points are joined by place.
+ */
+function faceLines(geometry, groups) {
+  const pos = geometry.getAttribute("position").array, ix = geometry.index.array;
+  const ids = new Map();
+  const id = (v) => {
+    const k = `${Math.round(pos[3 * v] * 1e4)},${Math.round(pos[3 * v + 1] * 1e4)},${Math.round(pos[3 * v + 2] * 1e4)}`;
+    let j = ids.get(k);
+    if (j === undefined) ids.set(k, (j = ids.size));
+    return j;
+  };
+  const sides = new Map(); // "a,b" -> { v: [vertex, vertex], faces: Set }
+  for (let g = 0; g < groups.length; g += 3) {
+    for (let t = groups[g]; t < groups[g] + groups[g + 1]; t++) {
+      for (let c = 0; c < 3; c++) {
+        const v = ix[3 * t + c], w = ix[3 * t + ((c + 1) % 3)], a = id(v), b = id(w);
+        if (a === b) continue;
+        const key = a < b ? `${a},${b}` : `${b},${a}`;
+        const s = sides.get(key) ?? { v: [v, w], faces: new Set(), n: 0 };
+        s.faces.add(groups[g + 2]);
+        s.n++;
+        sides.set(key, s);
+      }
+    }
+  }
+  const out = [];
+  for (const s of sides.values()) {
+    if (s.faces.size < 2 && s.n > 1) continue;
+    for (const v of s.v) out.push(pos[3 * v], pos[3 * v + 1], pos[3 * v + 2]);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(out, 3));
+  return g;
+}
 /** Puts an object on a part's pose matrix, which applyPose changes in place. */
 function bindPose(o, matrix) {
   o.matrixAutoUpdate = false;
@@ -170,7 +206,7 @@ async function loadModel() {
     const geometry = geometryOf(m);
     const mesh = new THREE.Mesh(geometry, partMaterial);
     mesh.userData.path = m.path;
-    const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 28), edgeMaterial);
+    const edges = new THREE.LineSegments(faceLines(geometry, m.faceGroups), edgeMaterial);
     const part = {
       info, mesh, edges, geometry, groups: m.faceGroups, matrix: new THREE.Matrix4(),
       faceGeom: m.faceGeom ?? [], edgeGeom: m.edges ?? [], sheets: m.sheets ?? [], sketches: m.sketches ?? [], sketchPoints: m.sketchPoints ?? [],

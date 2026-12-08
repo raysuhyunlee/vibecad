@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { BooleanOp, JoinType, OcctKernel, SweepMode, TransitionMode, type EvolutionData, type LabelTag, type ShapeHandle } from "occt-wasm";
-import { boolean as meshBoolean, brepOf, gap as meshGap, overlap as meshOverlap, editCage, extendSheet, loadManifold, offsetSheet, sheetTris, subdivide, sweepSheet, thickenSheet, transformTris, type Tris } from "./mesh.ts";
+import { boolean as meshBoolean, brepOf, creaseRegions, gap as meshGap, overlap as meshOverlap, editCage, extendSheet, loadManifold, offsetSheet, sheetTris, subdivide, sweepSheet, thickenSheet, transformTris, type Tris } from "./mesh.ts";
 import { netCoords } from "./net.ts";
 import type { Profiler } from "./profile.ts";
 import { blendSections, FIT, fitCurve, fitGrid, meet, Track, type SectionSurface, type Support } from "./sections.ts";
@@ -13,6 +13,7 @@ import {
 } from "./lang.ts";
 
 const HASH_BOUND = 2147483647;
+const CREASE_DEG = 28; // a mesh body's listed face runs on across folds gentler than this, as the viewer draws its lines
 /** The display mesh's tolerances, in mm and radians; volumes are measured on it too. */
 const MESH = { linearDeflection: 0.05, angularDeflection: 0.3 };
 const DEG = Math.PI / 180;
@@ -80,6 +81,8 @@ export interface FaceInfo {
   id: string;
   /** Semantic name, e.g. "mount[2].side". */
   name: string;
+  /** Other names the face answers to, where faces were merged into it. */
+  also?: string[];
   /** Source line of the feature that created the face. */
   src: Src;
   surface: string;
@@ -242,7 +245,10 @@ interface Tag {
   name: string;
   node: Solid;
   body?: string;
+  /** The names of faces merged into this one, which select it too. */
+  also?: string[];
 }
+const tagNames = (t: { name: string; also?: string[] }) => (t.also ? [t.name, ...t.also] : [t.name]);
 interface Evaluated {
   shape: ShapeHandle;
   tags: Map<number, Tag>;
@@ -271,13 +277,13 @@ interface FilletTool {
 /** A feature's result kept between runs: its solid as BRep, and each face's name and the key of the feature that made it, in face order. */
 export interface KeptFeature {
   brep: Uint8Array;
-  faces: Array<{ name: string; from: string; body?: string }>;
+  faces: Array<{ name: string; from: string; body?: string; also?: string[] }>;
 }
 /**
  * Kept features from another version are rebuilt. Bump this when a change to evaluation can change
  * any feature's solid or face names; the pinned kernel version counts on its own.
  */
-export const FEATURES_VERSION = `10/occt-wasm@${JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies["occt-wasm"]}`;
+export const FEATURES_VERSION = `11/occt-wasm@${JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies["occt-wasm"]}`;
 /** One part's feature results by key, so a changed part rebuilds only the features after the change. `put` gets every feature the build used, kept or new. */
 export interface FeatureStore {
   get(key: string): KeptFeature | undefined;
@@ -399,7 +405,7 @@ class Evaluator {
   save(key: string, r: Evaluated) {
     const faces = this.faces(r.shape).map((f) => {
       const t = r.tags.get(this.hash(f));
-      return t ? { name: t.name, from: this.keyOf(t.node), ...(t.body && { body: t.body }) } : undefined;
+      return t ? { name: t.name, from: this.keyOf(t.node), ...(t.body && { body: t.body }), ...(t.also && { also: t.also }) } : undefined;
     });
     if (faces.every((f) => f !== undefined)) this.store!.put(key, { brep: this.k.toBREPBinary(r.shape), faces });
   }
@@ -421,8 +427,8 @@ class Evaluator {
       };
       walk(n);
       const tags = new Map(fs.map((f, i): [number, Tag] => {
-        const { name, from, body } = kept.faces[i]!;
-        return [this.hash(f), { name, node: nodes.get(from) ?? n, ...(body && { body }) }];
+        const { name, from, body, also } = kept.faces[i]!;
+        return [this.hash(f), { name, node: nodes.get(from) ?? n, ...(body && { body }), ...(also && { also }) }];
       }));
       return { shape, tags, feature: kept, ...(fs.length && !this.k.getSubShapes(shape, "edge").length && { mesh: true }) };
     } catch {
@@ -2762,7 +2768,37 @@ class Evaluator {
           "The kernel lost a body, which happens where bodies only touch along an edge. Make them overlap, or share a whole face.");
       }
     }
-    return r;
+    return this.unified(r, first);
+  }
+
+  /**
+   * Merges faces on one surface, as a fused plate and rib leave their shared top in pieces. A merged face keeps a name
+   * from the first input where it has one, and answers to the others.
+   */
+  unified(r: Evaluated, first: Evaluated): Evaluated {
+    const k = this.k, u = k.unifySameDomainWithHistory(r.shape, [...r.tags.keys()], HASH_BOUND);
+    const sources = new Map<number, Tag[]>();
+    for (let i = 0; i < u.modified.length; ) {
+      const from = r.tags.get(u.modified[i]!), count = u.modified[i + 1]!;
+      for (let j = 0; j < count; j++) {
+        const to = u.modified[i + 2 + j]!;
+        if (from) (sources.get(to) ?? sources.set(to, []).get(to)!).push(from);
+      }
+      i += 2 + count;
+    }
+    const own = new Set(first.tags.values()), tags = new Map<number, Tag>(), faces = this.faces(u.result);
+    for (const f of faces) {
+      const h = this.hash(f), from = sources.get(h);
+      let t = r.tags.get(h);
+      if (from) {
+        const primary = from.find((x) => own.has(x)) ?? from[0]!, names = new Set(from.flatMap(tagNames));
+        names.delete(primary.name);
+        t = names.size ? { ...primary, also: [...names].sort() } : primary;
+      }
+      if (t) tags.set(h, t);
+    }
+    // Where history lost a face, the pieces stay.
+    return tags.size === faces.length ? { ...r, shape: u.result, tags } : r;
   }
 
   apply(n: Solid, inputs: Evaluated[]): Evaluated {
@@ -3427,7 +3463,7 @@ class Evaluator {
     const fs = this.faces(shape);
     const out = fs.filter((f) => {
       const t = e.tags.get(this.hash(f));
-      return t && names.some((name) => matches(t.name, name));
+      return t && names.some((name) => tagNames(t).some((own) => matches(own, name)));
     });
     if (out.length === 0) throw this.noMatch(n, `faces ${names.join(", ")}`, e);
     return out;
@@ -3443,10 +3479,10 @@ class Evaluator {
     }
     const edgeFaces = new Map<number, string[]>();
     for (const f of this.faces(solid)) {
-      const name = e.tags.get(this.hash(f))?.name ?? "";
+      const t = e.tags.get(this.hash(f)), own = t ? tagNames(t) : [""];
       for (const edge of k.getSubShapes(f, "edge")) {
         const h = this.hash(edge);
-        edgeFaces.set(h, [...(edgeFaces.get(h) ?? []), name]);
+        edgeFaces.set(h, [...(edgeFaces.get(h) ?? []), ...own]);
       }
     }
     // A trimmed surface's edge lies beside the tool face that cut it.
@@ -3474,7 +3510,7 @@ class Evaluator {
   }
 
   noMatch(n: Where, what: string, e: Named) {
-    const names = [...new Set([...e.tags.values()].map((t) => t.name))].sort();
+    const names = [...new Set([...e.tags.values()].flatMap(tagNames))].sort();
     return new CadError(
       "EMPTY_SELECTION",
       `${n.op} selected no ${what}`,
@@ -3835,21 +3871,80 @@ function meshVolume(k: OcctKernel, shape: ShapeHandle): number {
   return v / 6;
 }
 
-/** Each face's area and center from the display mesh, by face hash, within about 0.1 percent, as volumes are. */
-function meshFaces(k: OcctKernel, shape: ShapeHandle): Map<number, { area: number; center: Vec3 }> {
-  const { positions: p, indices: ix, faceGroups: g } = k.meshShape(shape, MESH);
-  const out = new Map<number, { area: number; center: Vec3 }>();
-  for (let i = 0; g && i < g.length; i += 3) {
-    let area = 0, c: Vec3 = [0, 0, 0];
-    for (let t = g[i]!; t < g[i]! + g[i + 1]!; t += 3) {
-      const [a, b, d] = [0, 1, 2].map((j) => [p[ix[t + j]! * 3]!, p[ix[t + j]! * 3 + 1]!, p[ix[t + j]! * 3 + 2]!] as Vec3) as [Vec3, Vec3, Vec3];
-      const w = Math.hypot(...cross(sub(b, a), sub(d, a))) / 2;
-      area += w;
-      c = add(c, scale(add(add(a, b), d), w / 3));
-    }
-    if (area > 0) out.set(g[i + 2]!, { area, center: scale(c, 1 / area) });
+/**
+ * A part's faces as listed and drawn: each kernel face, but a mesh body's faces as runs of triangles without a fold,
+ * whatever names they carry, each listed under the name over most of its area.
+ */
+function partFaces(k: OcctKernel, ev: Evaluator, shape: ShapeHandle, tags: Map<number, Tag>) {
+  const m = k.meshShape(shape, MESH), p = m.positions, ix = m.indices, g = m.faceGroups ?? new Int32Array();
+  const kernelFaces = ev.faces(shape), byHash = new Map(kernelFaces.map((f) => [ev.hash(f), f]));
+  const isMesh = (f: ShapeHandle) => k.surfaceType(f) === "other" && !k.getSubShapes(f, "edge").length;
+  const corner = (t: number): Vec3 => [p[ix[t]! * 3]!, p[ix[t]! * 3 + 1]!, p[ix[t]! * 3 + 2]!];
+  /** A triangle's area and area-weighted center, by its first index. */
+  const weigh = (t: number) => {
+    const [a, b, c] = [corner(t), corner(t + 1), corner(t + 2)], w = Math.hypot(...cross(sub(b, a), sub(c, a))) / 2;
+    return { w, c: scale(add(add(a, b), c), w / 3) };
+  };
+  type Entry = { tag: Tag; order: number; geom: FaceGeom; kind: string; tris: number[]; exact?: ShapeHandle };
+  const trisOf = new Map<number, number[]>();
+  for (let i = 0; i < g.length; i += 3) {
+    const list = trisOf.get(g[i + 2]!) ?? trisOf.set(g[i + 2]!, []).get(g[i + 2]!)!;
+    for (let t = g[i]!; t < g[i]! + g[i + 1]!; t += 3) list.push(t);
   }
-  return out;
+  const entries: Entry[] = [], order = new Map<number, number>();
+  const meshTris: number[] = [], meshTag: number[] = [];
+  kernelFaces.forEach((f, i) => {
+    const h = ev.hash(f), t = tags.get(h)!, tris = trisOf.get(h) ?? [];
+    order.set(h, i);
+    if (isMesh(f)) for (const tri of tris) meshTris.push(tri), meshTag.push(h);
+    else entries.push({ tag: t, order: i, geom: faceGeomOf(k, f), kind: k.surfaceType(f), tris, exact: f });
+  });
+  if (meshTris.length) {
+    const sub3 = new Uint32Array(meshTris.length * 3);
+    meshTris.forEach((t, j) => sub3.set([ix[t]!, ix[t + 1]!, ix[t + 2]!], 3 * j));
+    const region = creaseRegions({ pos: p, tri: sub3, group: new Uint32Array(meshTris.length) }, CREASE_DEG);
+    const runs = new Map<number, { tris: number[]; area: Map<number, number> }>();
+    region.forEach((r, j) => {
+      const run = runs.get(r) ?? runs.set(r, { tris: [], area: new Map() }).get(r)!;
+      run.tris.push(meshTris[j]!);
+      run.area.set(meshTag[j]!, (run.area.get(meshTag[j]!) ?? 0) + weigh(meshTris[j]!).w);
+    });
+    for (const run of runs.values()) {
+      const h = [...run.area].reduce((x, y) => (y[1] > x[1] ? y : x))[0];
+      // Slivers along a fold carry a neighbor's name; they answer for no part of the face.
+      const names = new Set([...run.area].filter(([x, a]) => x === h || a > 0.01).flatMap(([x]) => tagNames(tags.get(x)!))), tag = tags.get(h)!;
+      names.delete(tag.name);
+      entries.push({ tag: names.size ? { ...tag, also: [...names].sort() } : tag, order: order.get(h)! + run.tris[0]! / ix.length, geom: { kind: "mesh" }, kind: "mesh", tris: run.tris });
+    }
+  }
+  // In the kernel's order, a mesh body's runs after their main face.
+  entries.sort((a, b) => a.order - b.order);
+  const seen = new Map<string, number>(), indices = new Uint32Array(ix.length), groups: number[] = [];
+  let at = 0;
+  const faces: FaceInfo[] = entries.map((e, i) => {
+    groups.push(at / 3, e.tris.length, i);
+    let area = 0, c: Vec3 = [0, 0, 0];
+    for (const t of e.tris) {
+      indices.set([ix[t]!, ix[t + 1]!, ix[t + 2]!], at), at += 3;
+      const x = weigh(t);
+      area += x.w, c = add(c, x.c);
+    }
+    // An exact area takes long only on a spline face, which takes the mesh's.
+    const exact = e.exact && !["bspline", "bezier", "offset"].includes(e.kind) ? e.exact : undefined;
+    const n = (seen.get(e.tag.name) ?? 0) + 1;
+    seen.set(e.tag.name, n);
+    return {
+      id: n === 1 ? e.tag.name : `${e.tag.name}~${n}`,
+      name: e.tag.name,
+      ...(e.tag.also && { also: e.tag.also }),
+      src: e.tag.node.src,
+      surface: e.kind,
+      area: round(exact ? k.getSurfaceArea(exact) : area),
+      center: (exact ? tuple(k.getSurfaceCenterOfMass(exact)) : scale(c, 1 / (area || 1))).map(round) as Vec3,
+    };
+  });
+  const mesh: MeshData = { path: "", positions: m.positions, normals: m.normals, indices: indices.subarray(0, at), faceGroups: groups };
+  return { faces, faceGeom: entries.map((e) => e.geom), mesh };
 }
 
 function toMesh(k: OcctKernel, shape: ShapeHandle, path: string, indexOf: (hash: number) => number): MeshData {
@@ -4001,26 +4096,7 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
   // A part of surfaces alone has an empty compound for its shape.
   const shape = evaluated.length === 1 ? evaluated[0]!.shape : k.makeCompound(evaluated.map((e) => e.shape));
   const tags = new Map(evaluated.flatMap((e) => [...e.tags]));
-  const seen = new Map<string, number>();
-  const faceIndex = new Map<number, number>();
-  const measured = meshFaces(k, shape);
-  const faces: FaceInfo[] = ev.faces(shape).map((f, i) => {
-    // An exact area takes long only on a spline face.
-    const own = k.surfaceType(f), kind = own === "other" && !k.getSubShapes(f, "edge").length ? "mesh" : own;
-    const h = ev.hash(f), m = ["bspline", "bezier", "offset", "mesh"].includes(kind) ? measured.get(h) : undefined;
-    faceIndex.set(h, i);
-    const t = tags.get(h)!;
-    const n = (seen.get(t.name) ?? 0) + 1;
-    seen.set(t.name, n);
-    return {
-      id: n === 1 ? t.name : `${t.name}~${n}`,
-      name: t.name,
-      src: t.node.src,
-      surface: kind,
-      area: round(m ? m.area : k.getSurfaceArea(f)),
-      center: (m ? m.center : tuple(k.getSurfaceCenterOfMass(f))).map(round) as Vec3,
-    };
-  });
+  const { faces, faceGeom, mesh } = partFaces(k, ev, shape, tags);
 
   const steps: StepInfo[] = [];
   const stepMeshes = new Map<number, MeshData>();
@@ -4121,8 +4197,8 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean): PartBuild 
       volume: round(meshVolume(k, shape)), bbox: bboxOf(k, shape, surfaces, sheets), faces, steps, bodies, surfaces,
     },
     mesh: {
-      ...toMesh(k, shape, "", (h) => faceIndex.get(h) ?? -1),
-      faceGeom: ev.faces(shape).map((f) => faceGeomOf(k, f)),
+      ...mesh,
+      faceGeom,
       edges: edgesOf(k, shape),
       ...(sheets.length && { sheets }),
       ...(sketches.length && { sketches, sketchPoints }),

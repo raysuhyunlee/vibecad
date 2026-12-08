@@ -478,6 +478,7 @@ function avg(ps: Vec3[]): Vec3 {
   for (const p of ps) s[0] += p[0], s[1] += p[1], s[2] += p[2];
   return [s[0] / ps.length, s[1] / ps.length, s[2] / ps.length];
 }
+const sub = (a: Vec3, b: Vec3): Vec3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 const add = (a: Vec3, b: Vec3): Vec3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
 const scale = (a: Vec3, s: number): Vec3 => [a[0] * s, a[1] * s, a[2] * s];
 const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -494,4 +495,55 @@ function polyNormal(ps: Vec3[]): Vec3 {
     n[2] += (p[0] - q[0]) * (p[1] + q[1]);
   });
   return scale(n, 0.5);
+}
+
+/**
+ * Each triangle's region: triangles sharing an edge are in one region unless their normals part by more than
+ * creaseDeg, so a region runs on without a fold. Points are joined by place, as faces may keep their own copies.
+ */
+export function creaseRegions(t: Tris, creaseDeg: number): Uint32Array {
+  const ids = new Map<string, number>();
+  const at = (v: number) => {
+    const s = `${Math.round(t.pos[3 * v]! * 1e5)},${Math.round(t.pos[3 * v + 1]! * 1e5)},${Math.round(t.pos[3 * v + 2]! * 1e5)}`;
+    let j = ids.get(s);
+    if (j === undefined) ids.set(s, (j = ids.size));
+    return j;
+  };
+  const n = t.tri.length / 3, normals: Vec3[] = [];
+  const root = Array.from({ length: n }, (_, i) => i), find = (i: number): number => (root[i] === i ? i : (root[i] = find(root[i]!)));
+  const sides = new Map<string, number[]>();
+  for (let f = 0; f < n; f++) {
+    const p = [0, 1, 2].map((c) => t.tri[3 * f + c]!);
+    const q = p.map((v): Vec3 => [t.pos[3 * v]!, t.pos[3 * v + 1]!, t.pos[3 * v + 2]!]);
+    // A sliver's normal is noise, so it folds into its neighbors.
+    const nv = cross(sub(q[1]!, q[0]!), sub(q[2]!, q[0]!));
+    normals.push(Math.hypot(...nv) < 1e-6 ? [0, 0, 0] : unit(nv));
+    const w = p.map(at);
+    for (let c = 0; c < 3; c++) {
+      const a = w[c]!, b = w[(c + 1) % 3]!;
+      if (a === b) continue;
+      const key = a < b ? `${a},${b}` : `${b},${a}`;
+      (sides.get(key) ?? sides.set(key, []).get(key)!).push(f);
+    }
+  }
+  const cos = Math.cos((creaseDeg * Math.PI) / 180);
+  const flat = (f: number) => normals[f]![0] === 0 && normals[f]![1] === 0 && normals[f]![2] === 0;
+  for (const fs of sides.values()) {
+    if (fs.length !== 2) continue;
+    const [a, b] = fs as [number, number];
+    if (!flat(a) && !flat(b) && dot(normals[a]!, normals[b]!) >= cos) root[find(a)] = find(b);
+  }
+  // A sliver has no normal to fold by, so it joins a neighbor's region afterwards and never bridges two.
+  const near = new Map<number, number[]>();
+  for (const fs of sides.values()) for (const f of fs) near.set(f, [...(near.get(f) ?? []), ...fs.filter((g) => g !== f)]);
+  for (let pass = 0, left = true; left && pass < 8; pass++) {
+    left = false;
+    for (let f = 0; f < n; f++) {
+      if (!flat(f) || root[f] !== f) continue; // only slivers not yet placed, each still alone
+      const to = (near.get(f) ?? []).find((g) => !flat(g) || root[g] !== g);
+      if (to === undefined) left = true;
+      else root[f] = find(to);
+    }
+  }
+  return Uint32Array.from(root, (_, i) => find(i));
 }

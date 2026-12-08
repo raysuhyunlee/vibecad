@@ -64,6 +64,17 @@ test("an empty selection reports the source line and the available faces", async
 const facesOf = async (solid: ReturnType<typeof box>) => (await build(part("P", () => solid)())).model.parts[0]!;
 const closeTo = (a: number, b: number, tol = 1e-6) => assert.ok(Math.abs(a - b) < tol, `${a} is not ${b}`);
 
+test("a union merges faces on one surface, keeping the first input's name and answering to the other's", async () => {
+  // Two boxes side by side, flush top and bottom: their tops are one plane.
+  const p = await facesOf(box(20, 10, 5).named("a").union(box(10, 10, 5).named("b").translate(15, 0, 0)).fillet(1, edges.of("b.top")));
+  const top = p.faces.filter((f) => f.name === "a.top");
+  assert.equal(top.length, 1);
+  assert.deepEqual(top[0]!.also, ["b.top"]);
+  // b.top still selects: the fillet takes the merged top's whole outline, so the flat top shrinks.
+  assert.ok(top[0]!.area > 200 && top[0]!.area < 25 * 10 - 1, `top ${top[0]!.area}`);
+  assert.ok(!p.faces.some((f) => f.name === "b.top"));
+});
+
 test("a path names each wall after its segment, and unnamed walls by their place in the outline", async () => {
   const outline = path([0, 0]).line([20, 0]).named("floor")
     .arc([20, 5], [20, 10]).named("nose")
@@ -1688,7 +1699,8 @@ test("a subd cage thickens into a mesh body that takes booleans, an upTo extrude
   const shell = thicken(skin, -2).named("shell");
   const post = extrude(circle(4), 40, plane([0, 0, -5]), { upTo: skin, offset: -1 }).named("post");
   const p = await facesOf(shell.union(post).cut(cylinder(1.5, 60).named("hole").translate(0, 0, -10)).translate(5, 0, 0));
-  assert.deepEqual(p.faces.map((f) => f.id).sort(), ["hole.side", "post.bottom", "post.side", "shell.bottom.dome", "shell.top.dome", "shell.wall"]);
+  // The wall folds at the square's corners, so it lists as four faces.
+  assert.deepEqual(p.faces.map((f) => f.id).sort(), ["hole.side", "post.bottom", "post.side", "shell.bottom.dome", "shell.top.dome", "shell.wall", "shell.wall~2", "shell.wall~3", "shell.wall~4"]);
   closeTo(p.bbox.min[0], -25, 1e-4);
   closeTo(p.bbox.min[2], -5, 1e-4);
   // The dome stays under its raised points, and the corners stay put.
@@ -1711,7 +1723,10 @@ test("a subd's cage edits chain as steps, each on the one before, and name the f
   const boss = flat.extrude("mid", 10).named("boss").move("rim", [0, 0, -2]).named("sunk").crease("boss", "mid").named("sharp");
   const built = await build(part("P", () => ({ solid: thicken(boss, -1).named("t"), surfaces: { boss } }))());
   const p = built.model.parts[0]!;
-  assert.deepEqual(p.faces.map((f) => f.id).sort(), ["t.bottom.boss", "t.bottom.mid", "t.bottom.rim", "t.top.boss", "t.top.mid", "t.top.rim", "t.wall"]);
+  // Faces split at folds, not names: the boss's sides run on smoothly into a neighbor and are listed under it.
+  const names = p.faces.flatMap((f) => [f.name, ...(f.also ?? [])]);
+  for (const n of ["t.bottom.boss", "t.bottom.mid", "t.bottom.rim", "t.top.boss", "t.top.mid", "t.top.rim", "t.wall"]) assert.ok(names.includes(n), n);
+  assert.ok(p.faces.some((f) => f.name === "t.top.mid" && !f.also), "the creased top of the boss is a face of its own");
   // The boss rises from the sunk rim; the steps list back to the first cage.
   assert.ok(p.bbox.max[2] > 5 && p.bbox.min[2] < -2, `z ${p.bbox.min[2]} to ${p.bbox.max[2]}`);
   const chain: string[] = [];
