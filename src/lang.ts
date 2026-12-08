@@ -3,6 +3,7 @@
 import { basename, dirname, resolve } from "node:path";
 
 import type { Cage } from "./mesh.ts";
+import { interpolatePeriodic, interpolateWithTangents } from "./spline.ts";
 export type { Cage } from "./mesh.ts";
 
 export type Vec3 = [number, number, number];
@@ -84,6 +85,62 @@ export interface Profile {
   /** Applied in order after the segments. See offset. */
   offsets?: number[];
   region?: Region;
+}
+/**
+ * Points along a drawn curve, in order and no farther apart than about `step`: an open path from its start, or a closed
+ * outline's segments. Each is on the curve exactly as the kernel builds it, so the curve can lay out other geometry,
+ * such as a subd cage's rings along a section. Takes lines, arcs, splines and closed splines.
+ */
+export function pointsOn(curve: OpenProfile | Profile, step = 1): Pt[] {
+  if (!(step > 0)) throw new Error(`pointsOn: step must be positive, got ${step}`);
+  const segs = "curve" in curve ? curve.curve : curve.segments;
+  let at: Pt | undefined = "curve" in curve ? curve.start : undefined;
+  const out: Pt[] = at ? [at] : [];
+  const add = (f: (u: number) => Pt, length: number) => {
+    const n = Math.max(1, Math.ceil(length / step));
+    for (let i = at ? 1 : 0; i <= n; i++) out.push(f(i / n));
+    at = f(1);
+  };
+  for (const g of segs) {
+    if (g.t === "line") add((u) => [g.a[0] + (g.b[0] - g.a[0]) * u, g.a[1] + (g.b[1] - g.a[1]) * u], dist(g.a, g.b));
+    else if (g.t === "arc" || g.t === "circle") {
+      const [a0, a1] = g.t === "arc" ? [g.a0, g.a1] : [0, 2 * Math.PI];
+      const p = (a: number): Pt => [g.c[0] + g.r * Math.cos(a), g.c[1] + g.r * Math.sin(a)];
+      // An arc keeps its angles in increasing order, so it runs backward when the curve reaches its far end first.
+      const back = at !== undefined && dist(at, p(a1)) < dist(at, p(a0));
+      add((u) => p(back ? a1 - (a1 - a0) * u : a0 + (a1 - a0) * u), g.r * Math.abs(a1 - a0));
+    } else if (g.t === "spline" || g.t === "closedSpline") {
+      const pts = g.through.map(([x, y]): Vec3 => [x, y, 0]);
+      const c = g.t === "spline"
+        ? { ...interpolateWithTangents(pts, [g.start[0], g.start[1], 0], [g.end[0], g.end[1], 0]), periodic: false }
+        : { ...interpolatePeriodic(pts), periodic: true };
+      const length = pts.reduce((t, q, i) => t + (i ? dist([q[0], q[1]], [pts[i - 1]![0], pts[i - 1]![1]]) : 0), 0);
+      add((u) => cubicAt(c, u), 1.2 * length);
+    } else throw new Error(`pointsOn: takes lines, arcs and splines, not a ${g.t}`);
+  }
+  return out;
+}
+/** A cubic B-spline's point at u from 0 to 1 over its knots: clamped with its ends' knots repeated, or periodic. */
+function cubicAt(c: { poles: Vec3[]; knots: number[]; mults: number[]; periodic: boolean }, u: number): Pt {
+  const flat = c.knots.flatMap((k, i) => new Array<number>(c.mults[i]!).fill(k));
+  const poles = [...c.poles];
+  if (c.periodic) {
+    // Unwrap: three knots on each side, spaced as at the other end, and the first three poles again at the end.
+    const span = flat.at(-1)! - flat[0]!, inner = flat.slice(0, -1);
+    flat.splice(0, flat.length, ...inner.slice(-3).map((k) => k - span), ...inner, ...inner.slice(0, 4).map((k) => k + span));
+    poles.push(...poles.slice(0, 3));
+  }
+  const lo = flat[3]!, hi = flat[flat.length - 4]!, t = lo + (hi - lo) * Math.min(1, Math.max(0, u));
+  let k = 3;
+  while (k < flat.length - 5 && t >= flat[k + 1]!) k++;
+  const d = [0, 1, 2, 3].map((j) => [...poles[k - 3 + j]!] as Vec3);
+  for (let r = 1; r <= 3; r++) {
+    for (let j = 3; j >= r; j--) {
+      const i = k - 3 + j, a = (t - flat[i]!) / (flat[i + 4 - r]! - flat[i]!);
+      d[j] = [0, 1, 2].map((m) => (1 - a) * d[j - 1]![m]! + a * d[j]![m]!) as Vec3;
+    }
+  }
+  return [d[3]![0], d[3]![1]];
 }
 /** Profiles of a sketch, by the names of the loops they lie inside, or by points in them. */
 export interface Region {

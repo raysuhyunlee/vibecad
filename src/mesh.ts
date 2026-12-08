@@ -394,6 +394,30 @@ export function boolean(op: "union" | "cut" | "intersect", parts: Tris[]): Tris 
   return out;
 }
 
+/** The least distance between two solids, 0 where they touch or overlap. */
+export function gap(a: Tris, b: Tris): number {
+  const [x, y] = [toManifold(a), toManifold(b)];
+  const box = (m: Manifold) => m.boundingBox();
+  const [p, q] = [box(x), box(y)];
+  const far = Math.hypot(...[0, 1, 2].map((i) => Math.max(p.max[i]!, q.max[i]!) - Math.min(p.min[i]!, q.min[i]!)));
+  // Its cost grows with how far it searches, so it looks near first and twice as far each time it finds nothing.
+  let d = Infinity;
+  for (let reach = 1; d === Infinity; reach *= 2) {
+    const r = x.minGap(y, Math.min(reach, far + 1));
+    if (r < reach || reach > far) d = r;
+  }
+  x.delete(), y.delete();
+  return d;
+}
+
+/** The volume two solids share. */
+export function overlap(a: Tris, b: Tris): number {
+  const [x, y] = [toManifold(a), toManifold(b)];
+  const both = mf().Manifold.intersection(x, y), v = both.volume();
+  for (const m of [x, y, both]) m.delete();
+  return v;
+}
+
 /** Moves points by a 3 x 4 row-major matrix. */
 export function transformTris(t: Tris, m: number[]): Tris {
   const pos = new Float64Array(t.pos.length);

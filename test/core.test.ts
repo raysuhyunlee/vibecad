@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   assembly, box, check, circle, closedSpline, cone, cylinder, edges, extrude, helix, importStep, knurl, loft, mate, minClearance, motion, multiSection, noCollision, offset, onEdge, onFace, outerTangent, part, path,
-  plane, polygon, port, project, railRevolve, railRevolveSurface, rect, revolute, revolve, roundedRect, sketch, slider, sphere, spine, subd, surface, sweep, thicken, thread, world,
+  plane, pointsOn, polygon, port, project, railRevolve, railRevolveSurface, rect, revolute, revolve, roundedRect, sketch, slider, sphere, spine, subd, surface, sweep, thicken, thread, world,
 } from "../src/index.ts";
 import { build as buildModel, CadError, getKernel, type KeptFeature, type PartResult, type PartStore } from "../src/eval.ts";
 import type { Vec3 } from "../src/lang.ts";
@@ -1763,4 +1763,35 @@ test("extend runs a subd's sheet on past its open edges, and a mesh body's named
   const outline = project(onEdge(plate, edges.of("p.top").of("p.wall")));
   const block = await facesOf(extrude(outline, 1, plane([0, 0, 5])));
   closeTo(block.volume, 400, 1);
+});
+
+test("a placed mesh body moves with its place, and checks measure it", async () => {
+  const points: Vec3[] = [];
+  for (let j = 0; j < 3; j++) for (let i = 0; i < 3; i++) points.push([i * 10 - 10, j * 10 - 10, 0]);
+  const flat = subd({ points, faces: { a: [[0, 1, 4, 3], [1, 2, 5, 4], [3, 4, 7, 6], [4, 5, 8, 7]] } });
+  const Plate = part("Plate", () => ({ solid: thicken(flat, -1).named("plate"), ports: { base: port([0, 0, -1], [0, 0, -1]) } }));
+  const Block = part("Block", () => ({ solid: box(10, 10, 10).named("block"), ports: { top: port([0, 0, 10]) } }));
+  const built = await build(assembly("A", () => {
+    const plate = Plate(), block = Block();
+    return {
+      parts: { block, plate },
+      mates: [mate(block.port("top"), plate.port("base"), { gap: 3 })],
+      checks: [minClearance(plate, block, 2.5), minClearance(plate, block, 3.5)],
+    };
+  })());
+  const placed = built.model.parts.find((p) => p.type === "Plate")!;
+  closeTo(placed.bbox.min[2], 13, 1e-3);
+  assert.deepEqual(built.model.checks.map((c) => c.pass), [true, false]);
+});
+
+test("pointsOn walks a drawn curve as the kernel builds it", () => {
+  const open = pointsOn(path([0, 0]).spline([[10, 5], [20, 0]], { start: [1, 1], end: [1, -1] }).line([30, 0]).open(), 0.01);
+  const near = (q: [number, number]) => Math.min(...open.map((p) => Math.hypot(p[0] - q[0], p[1] - q[1])));
+  assert.deepEqual(open[0], [0, 0]);
+  assert.deepEqual(open.at(-1), [30, 0]);
+  assert.ok(near([10, 5]) < 0.01 && near([20, 0]) < 1e-9);
+  // Points are no farther apart than about the step.
+  assert.ok(open.every((p, i) => i === 0 || Math.hypot(p[0] - open[i - 1]![0], p[1] - open[i - 1]![1]) < 0.02));
+  const ring = pointsOn(circle(10), 1);
+  assert.ok(ring.every((p) => Math.abs(Math.hypot(...p) - 10) < 1e-9));
 });

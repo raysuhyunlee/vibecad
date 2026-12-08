@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { BooleanOp, JoinType, OcctKernel, SweepMode, TransitionMode, type EvolutionData, type LabelTag, type ShapeHandle } from "occt-wasm";
-import { boolean as meshBoolean, brepOf, editCage, extendSheet, loadManifold, offsetSheet, sheetTris, subdivide, sweepSheet, thickenSheet, transformTris, type Tris } from "./mesh.ts";
+import { boolean as meshBoolean, brepOf, gap as meshGap, overlap as meshOverlap, editCage, extendSheet, loadManifold, offsetSheet, sheetTris, subdivide, sweepSheet, thickenSheet, transformTris, type Tris } from "./mesh.ts";
 import { netCoords } from "./net.ts";
 import type { Profiler } from "./profile.ts";
 import { blendSections, FIT, fitCurve, fitGrid, meet, Track, type SectionSurface, type Support } from "./sections.ts";
@@ -298,6 +298,21 @@ export function getKernel() {
       }
       return b;
     }) as typeof k.getBoundingBox;
+    // A mesh body's faces have no geometry for the kernel to move, so it would leave them in place; their triangles are
+    // moved instead, and the body rebuilt with a face per face, in order.
+    const transform = k.transform.bind(k);
+    k.transform = ((s: ShapeHandle, m: number[]) => {
+      if (!isMesh(k, s)) return transform(s, m);
+      const t = trisOfShape(k, s), groups = [...new Set(t.group)];
+      return k.fromBREP(brepOf(transformTris(t, m), groups).text);
+    }) as typeof k.transform;
+    // Nor curves or surfaces to measure from, so the distance between solids is Manifold's when either is one.
+    const distance = k.distanceBetween.bind(k);
+    k.distanceBetween = ((a: ShapeHandle, b: ShapeHandle) => {
+      const solid = (s: ShapeHandle) => k.getSubShapes(s, "solid").length > 0;
+      if (!(isMesh(k, a) || isMesh(k, b)) || !solid(a) || !solid(b)) return distance(a, b);
+      return meshGap(trisOfShape(k, a), trisOfShape(k, b));
+    }) as typeof k.distanceBetween;
     return k;
   }));
 }
@@ -4069,7 +4084,10 @@ function buildWith(k: OcctKernel, ev: Evaluator, root: Instance, opts: NonNullab
       distance: (a, b) => round(k.distanceBetween(of(a), of(b))),
       volume: (a) => round(k.getVolume(of(a))),
       overlap: (a, b) => {
-        const r = k.booleanOp(BooleanOp.Common, [of(a)], [of(b)]);
+        // A mesh body has no surfaces for the kernel's boolean, so Manifold takes it.
+        const [x, y] = [of(a), of(b)];
+        if (isMesh(k, x) || isMesh(k, y)) return round(meshOverlap(trisOfShape(k, x), trisOfShape(k, y)));
+        const r = k.booleanOp(BooleanOp.Common, [x], [y]);
         return k.getSubShapes(r.result, "solid").length ? round(k.getVolume(r.result)) : 0;
       },
       bbox: (a) => bboxOf(k, of(a)),
@@ -4165,6 +4183,17 @@ function buildWith(k: OcctKernel, ev: Evaluator, root: Instance, opts: NonNullab
 
 function round(v: number) {
   return Math.round(v * 1e6) / 1e6;
+}
+/** A mesh body: faces, all carrying only triangles, and no edges. */
+function isMesh(k: OcctKernel, s: ShapeHandle) {
+  return k.getSubShapes(s, "face").length > 0 && !k.getSubShapes(s, "edge").length;
+}
+/** A solid as triangles, a group per face in face order: a mesh body's own, any other's meshed finely. */
+function trisOfShape(k: OcctKernel, s: ShapeHandle): Tris {
+  const m = k.meshShape(s, isMesh(k, s) ? MESH : FINE), g = m.faceGroups ?? new Int32Array();
+  const group = new Uint32Array(m.indices.length / 3);
+  for (let i = 0, f = 0; i < g.length; i += 3, f++) group.fill(f, g[i]! / 3, (g[i]! + g[i + 1]!) / 3);
+  return { pos: m.positions, tri: Uint32Array.from(m.indices), group };
 }
 /** The shape's box, grown to hold the nets of shown surfaces, which hold their surfaces, and the meshes of those with no net. */
 function bboxOf(k: OcctKernel, s: ShapeHandle, surfaces: SurfaceInfo[] = [], sheets: SheetMesh[] = []): Bbox {
