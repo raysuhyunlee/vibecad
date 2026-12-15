@@ -305,7 +305,16 @@ button { font: inherit; color: inherit; }
   border-radius: var(--radius);
   background: var(--danger);
   color: #fff;
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s2);
 }
+#banner[hidden] { display: none; }
+#banner > div { flex: 1; min-width: 0; }
+#banner .icon { margin: calc(-1 * var(--s1)) calc(-1 * var(--s2)) 0 0; color: #fff; }
+#banner .icon:hover { background: rgb(255 255 255 / .2); }
+/* With an image open, the banner sits below its strip: 56px thumbs plus padding and border. */
+#stage:has(#gallery:not([hidden]) #strip:not([hidden])) #banner { top: calc(56px + 2 * var(--s2) + 1px + var(--s3)); }
 #banner .where { font: var(--font-sm) var(--mono); opacity: .9; }
 #empty {
   position: absolute;

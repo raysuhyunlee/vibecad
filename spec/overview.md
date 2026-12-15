@@ -249,6 +249,7 @@
 - only the tab on screen holds its build in memory; the others read theirs from disk when shown
 - pins, the draft message, the pose and the camera stay with their tab until it closes, even when its build is out of date; a pin goes when its face no longer exists
 - a message carries only the pins of the tab it is sent from
+- an error shows in a red banner over the view, below the image strip when an image is open; its close button hides that error until a different one comes or the build succeeds
 - only the tab on screen builds; a save rebuilds it over the kept model, unless its build is still fresh
 - stopping the app stops its running build; a build whose working directory is gone fails with `NO_WORKING_DIR`
 - right-clicking a file in the left panel, or Cmd/Ctrl+E for the file on screen, opens a menu to export it as STEP or STL; a STEP file is an assembly named after the root type with one component per part, named by its path, or one named part; the server runs `vibecad export`, which reuses a fresh kept build, and the browser downloads the file named after the source; an STL file has the display mesh's triangles, 0.05 mm and 0.3 rad; a failed export shows in the banner

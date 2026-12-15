@@ -3791,19 +3791,32 @@ addEventListener("keyup", (e) => {
 });
 
 // --- Server events ----------------------------------------------------------
+let bannerClosed = null; // the closed error's text, kept hidden until a different one comes
 function showBanner(error) {
   const b = $("banner");
-  b.hidden = !error;
-  if (!error) return;
+  const text = error && (error.hint ? `${error.message}. ${error.hint}` : error.message);
+  const where = error?.src ? `${error.src.file}:${error.src.line}` : "";
+  if (!error) bannerClosed = null;
+  b.hidden = !error || bannerClosed === text + where;
+  if (b.hidden) return;
   const msg = document.createElement("div");
-  msg.textContent = error.hint ? `${error.message}. ${error.hint}` : error.message;
-  b.replaceChildren(msg);
-  if (error.src) {
+  msg.className = "text";
+  msg.textContent = text;
+  const body = document.createElement("div");
+  body.append(msg);
+  if (where) {
     const w = document.createElement("div");
     w.className = "where";
-    w.textContent = `${error.src.file}:${error.src.line}`;
-    b.append(w);
+    w.textContent = where;
+    body.append(w);
   }
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "icon";
+  close.ariaLabel = close.title = "Close";
+  close.innerHTML = '<svg><use href="#i-x"/></svg>';
+  close.onclick = () => { bannerClosed = text + where; b.hidden = true; };
+  b.replaceChildren(body, close);
 }
 const events = new EventSource("/events");
 let desktopReady = false;
