@@ -26,14 +26,27 @@ export function rcFiles({ platform, shell, home }) {
   return [];
 }
 
-/** Writes the launcher, and adds its folder to PATH once. Returns the launcher's path. */
-export function installCli({ platform = process.platform, shell = process.env.SHELL, home, exe, cli, appImage }) {
-  const bin = join(home, ".vibecad", "bin");
+/** Git Bash finds no .cmd by bare name, so Windows also gets an extensionless script for it, as npm does. */
+const bashShim = (exe, cli) => `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec "${exe.replaceAll("\\", "/")}" "${cli.replaceAll("\\", "/")}" "$@"\n`;
+
+/** Writes the launcher into a folder. Returns the launcher's path. */
+export function writeLauncher({ platform = process.platform, bin, exe, cli, appImage }) {
   mkdirSync(bin, { recursive: true });
   const { name, text } = shim({ platform, exe, cli, appImage });
   const file = join(bin, name);
   if (!existsSync(file) || readFileSync(file, "utf8") !== text) writeFileSync(file, text);
   if (platform !== "win32") chmodSync(file, 0o755);
+  else {
+    const sh = join(bin, "vibecad"), text = bashShim(exe, cli);
+    if (!existsSync(sh) || readFileSync(sh, "utf8") !== text) writeFileSync(sh, text);
+  }
+  return file;
+}
+
+/** Writes the launcher in ~/.vibecad/bin, and adds that folder to PATH once. Returns the launcher's path. */
+export function installCli({ platform = process.platform, shell = process.env.SHELL, home, exe, cli, appImage }) {
+  const bin = join(home, ".vibecad", "bin");
+  const file = writeLauncher({ platform, bin, exe, cli, appImage });
 
   if (platform === "win32") {
     // The user PATH, so new terminals see it without a restart or admin rights.
