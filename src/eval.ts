@@ -109,6 +109,9 @@ export interface StepInfo {
 export interface BodyInfo {
   name: string;
   steps: number[];
+  /** Its faces and edges, by index in the part's `faces` and mesh `edges`, so the viewer can hide it. */
+  faces: number[];
+  edges: number[];
 }
 export interface Bbox {
   min: Vec3;
@@ -3889,7 +3892,7 @@ function partFaces(k: OcctKernel, ev: Evaluator, shape: ShapeHandle, tags: Map<n
     const [a, b, c] = [corner(t), corner(t + 1), corner(t + 2)], w = Math.hypot(...cross(sub(b, a), sub(c, a))) / 2;
     return { w, c: scale(add(add(a, b), c), w / 3) };
   };
-  type Entry = { tag: Tag; order: number; geom: FaceGeom; kind: string; tris: number[]; exact?: ShapeHandle };
+  type Entry = { tag: Tag; hash: number; order: number; geom: FaceGeom; kind: string; tris: number[]; exact?: ShapeHandle };
   const trisOf = new Map<number, number[]>();
   for (let i = 0; i < g.length; i += 3) {
     const list = trisOf.get(g[i + 2]!) ?? trisOf.set(g[i + 2]!, []).get(g[i + 2]!)!;
@@ -3901,7 +3904,7 @@ function partFaces(k: OcctKernel, ev: Evaluator, shape: ShapeHandle, tags: Map<n
     const h = ev.hash(f), t = tags.get(h)!, tris = trisOf.get(h) ?? [];
     order.set(h, i);
     if (isMesh(f)) for (const tri of tris) meshTris.push(tri), meshTag.push(h);
-    else entries.push({ tag: t, order: i, geom: faceGeomOf(k, f), kind: k.surfaceType(f), tris, exact: f });
+    else entries.push({ tag: t, hash: h, order: i, geom: faceGeomOf(k, f), kind: k.surfaceType(f), tris, exact: f });
   });
   if (meshTris.length) {
     const sub3 = new Uint32Array(meshTris.length * 3);
@@ -3918,7 +3921,7 @@ function partFaces(k: OcctKernel, ev: Evaluator, shape: ShapeHandle, tags: Map<n
       // Slivers along a fold carry a neighbor's name; they answer for no part of the face.
       const names = new Set([...run.area].filter(([x, a]) => x === h || a > 0.01).flatMap(([x]) => tagNames(tags.get(x)!))), tag = tags.get(h)!;
       names.delete(tag.name);
-      entries.push({ tag: names.size ? { ...tag, also: [...names].sort() } : tag, order: order.get(h)! + run.tris[0]! / ix.length, geom: { kind: "mesh" }, kind: "mesh", tris: run.tris });
+      entries.push({ tag: names.size ? { ...tag, also: [...names].sort() } : tag, hash: h, order: order.get(h)! + run.tris[0]! / ix.length, geom: { kind: "mesh" }, kind: "mesh", tris: run.tris });
     }
   }
   // In the kernel's order, a mesh body's runs after their main face.
@@ -3948,7 +3951,7 @@ function partFaces(k: OcctKernel, ev: Evaluator, shape: ShapeHandle, tags: Map<n
     };
   });
   const mesh: MeshData = { path: "", positions: m.positions, normals: m.normals, indices: indices.subarray(0, at), faceGroups: groups };
-  return { faces, faceGeom: entries.map((e) => e.geom), mesh };
+  return { faces, faceGeom: entries.map((e) => e.geom), faceHashes: entries.map((e) => e.hash), mesh };
 }
 
 function toMesh(k: OcctKernel, shape: ShapeHandle, path: string, indexOf: (hash: number) => number): MeshData {
@@ -4035,7 +4038,8 @@ function polyline(k: OcctKernel, e: ShapeHandle, least = 1): Vec3[] {
   const n = Math.max(own, least);
   return Array.from({ length: n + 1 }, (_, i) => tuple(k.curvePointAtParam(e, c.first + ((c.last - c.first) * i) / n)));
 }
-function edgesOf(k: OcctKernel, solid: ShapeHandle, open = false): EdgeGeom[] {
+/** `hashes` gets each returned edge's hash, in order. */
+function edgesOf(k: OcctKernel, solid: ShapeHandle, open = false, hashes?: number[]): EdgeGeom[] {
   const facesOf = new Map<number, Set<number>>();
   k.getSubShapes(solid, "face").forEach((f, i) => {
     for (const e of k.getSubShapes(f, "edge")) {
@@ -4058,6 +4062,7 @@ function edgesOf(k: OcctKernel, solid: ShapeHandle, open = false): EdgeGeom[] {
       Object.assign(edge, { center: tuple(c.center), axis: tuple(c.axis), x: tuple(c.xDirection), radius: c.radius, first: c.first, last: c.last });
     }
     out.push(edge);
+    hashes?.push(h);
   }
   return out;
 }
@@ -4084,13 +4089,13 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean, meshed?: (n
   const k = ev.k;
   const given = Object.entries(inst.bodies!);
   // A body imported as several STEP solids becomes a body per solid, named after its STEP instance.
-  const split: Array<{ name: string; solid: Solid; pieces: string[] }> = given.map(([name, solid]) => {
+  const split: Array<{ name: string; solid: Solid; pieces: string[]; shapes: ShapeHandle[] }> = given.map(([name, solid]) => {
     const e = ev.eval(solid);
     const pieces = k.getSubShapes(e.shape, "solid");
-    if (pieces.length === 1) return { name, solid, pieces: [name] };
+    if (pieces.length === 1) return { name, solid, pieces: [name], shapes: pieces };
     const of = pieces.map((p) => [...new Set(ev.faces(p).map((f) => e.tags.get(ev.hash(f))?.body).filter((b) => b !== undefined))]);
     if (of.every((b) => b.length === 1) && new Set(of.map((b) => b[0])).size === pieces.length) {
-      return { name, solid, pieces: of.map((b) => (given.length === 1 && name === BODY ? b[0]! : `${name}.${b[0]}`)) };
+      return { name, solid, pieces: of.map((b) => (given.length === 1 && name === BODY ? b[0]! : `${name}.${b[0]}`)), shapes: pieces };
     }
     // Name each piece by the features its faces come from, so the loose one is easy to find.
     const named = pieces.map((p) => `[${[...new Set(ev.faces(p).map((f) => e.tags.get(ev.hash(f))?.node.name))].join(", ")}]`);
@@ -4101,7 +4106,8 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean, meshed?: (n
   // A part of surfaces alone has an empty compound for its shape.
   const shape = evaluated.length === 1 ? evaluated[0]!.shape : k.makeCompound(evaluated.map((e) => e.shape));
   const tags = new Map(evaluated.flatMap((e) => [...e.tags]));
-  const { faces, faceGeom, mesh } = partFaces(k, ev, shape, tags);
+  const { faces, faceGeom, faceHashes, mesh } = partFaces(k, ev, shape, tags);
+  const edgeHashes: number[] = [], edges = edgesOf(k, shape, false, edgeHashes);
   meshed?.();
 
   const steps: StepInfo[] = [];
@@ -4130,11 +4136,15 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean, meshed?: (n
       meshed?.(n);
     }
   };
-  const bodies: BodyInfo[] = split.flatMap(({ solid, pieces }) => {
+  const bodies: BodyInfo[] = split.flatMap(({ solid, pieces, shapes }) => {
     own = [];
     walk(solid);
     const steps = own;
-    return pieces.map((name) => ({ name, steps }));
+    return pieces.map((name, i) => {
+      const fs = new Set(ev.faces(shapes[i]!).map((f) => ev.hash(f))), es = new Set(k.getSubShapes(shapes[i]!, "edge").map((e) => ev.hash(e)));
+      const within = (hashes: number[], of: Set<number>) => hashes.flatMap((h, j) => (of.has(h) ? [j] : []));
+      return { name, steps, faces: within(faceHashes, fs), edges: within(edgeHashes, es) };
+    });
   });
   // The part's own surfaces, then those its features use, each once.
   const found = new Map<Surface, string | undefined>(Object.entries(inst.surfaces ?? {}).map(([name, f]) => [f, name]));
@@ -4208,7 +4218,7 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean, meshed?: (n
     mesh: {
       ...mesh,
       faceGeom,
-      edges: edgesOf(k, shape),
+      edges,
       ...(sheets.length && { sheets }),
       ...(sketches.length && { sketches, sketchPoints }),
     },

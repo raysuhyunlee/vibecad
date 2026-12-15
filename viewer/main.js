@@ -84,6 +84,7 @@ let pose = {}; // joint path -> value the person set; kept by tab, never written
 let stepMeshes = {};
 let selectedPart = null;
 let hoveredPart = null; // part or sub-assembly path of the row under the pointer
+let hiddenKeys = new Set(); // hidden in the view: a place or part path, or "<part path>#<body>"
 let previewStep = null;
 let previewObject = null;
 let previous = null; // last model, to flash what changed
@@ -233,6 +234,7 @@ async function drawModel() {
     const edges = new THREE.LineSegments(faceLines(geometry, m.faceGroups), edgeMaterial);
     const part = {
       info, mesh, edges, geometry, groups: m.faceGroups, matrix: new THREE.Matrix4(),
+      baseIndex: geometry.index.array.slice(), hiddenFaces: "", hiddenEdges: new Set(),
       faceGeom: m.faceGeom ?? [], edgeGeom: m.edges ?? [], sheets: m.sheets ?? [], sketches: m.sketches ?? [], sketchPoints: m.sketchPoints ?? [],
     };
     bindPose(mesh, part.matrix);
@@ -301,7 +303,7 @@ function showView(file) {
 
   if (opened.entry) {
     keptByTab.set(opened.entry, {
-      refs: [...refs], nextRef, draft: input.value, pose, section,
+      refs: [...refs], nextRef, draft: input.value, pose, section, hiddenKeys,
       camera: views.has(opened.entry)
         ? { position: camera.position.clone(), target: controls.target.clone(), near: camera.near, far: camera.far }
         : keptByTab.get(opened.entry)?.camera,
@@ -314,6 +316,7 @@ function showView(file) {
   input.value = kept?.draft ?? "";
   pose = kept?.pose ?? {};
   section = kept?.section ?? null;
+  hiddenKeys = kept?.hiddenKeys ?? new Set();
   sectionArmed = false;
   placePlane();
   stopMotion();
@@ -1020,7 +1023,7 @@ function showTip(e, text) {
 }
 function pickSheet(e) {
   raycaster.setFromCamera(ndc(e), camera);
-  const hit = shownHit(sheets.map((s) => s.mesh));
+  const hit = shownHit(sheets.filter((s) => s.group.visible).map((s) => s.mesh));
   return hit && sheets.find((s) => s.mesh === hit.object);
 }
 
@@ -1081,6 +1084,7 @@ function pickEdge(e) {
   for (const [path, part] of parts) {
     if (!part.mesh.visible) continue;
     part.edgeGeom.forEach((edge, i) => {
+      if (part.hiddenEdges.has(i)) return;
       const best = nearest(edge.points.length / 3, (k, out) => out.fromArray(edge.points, 3 * k).applyMatrix4(part.matrix));
       if (best) near.push({ part: path, edge: i, ...best });
     });
@@ -1871,7 +1875,7 @@ function stepAssembly(now) {
   });
   applyPose();
   // Overlays share their part's matrix, so they hide with it.
-  const hidden = new Set([...assemblyAt].filter(([, off]) => !off).map(([path]) => parts.get(path)?.matrix));
+  const hidden = new Set([...assemblyAt].filter(([path, off]) => !off || partHidden(path)).map(([path]) => parts.get(path)?.matrix));
   for (const o of world.children) o.visible = !hidden.has(o.matrix);
 }
 function assemblyRow() {
@@ -1974,7 +1978,7 @@ function partRows() {
     }
     b.onpointerenter = () => setHoveredPart(p.path);
     b.onpointerleave = () => setHoveredPart(null);
-    out.push(withPlay(b, p.path, "", p.steps.map((s) => s.id), p.type, depth));
+    out.push(withEye(withPlay(b, p.path, "", p.steps.map((s) => s.id), p.type, depth), p.path, p.path ? leafName(p.path) : p.type));
     if (open) out.push(...bodyRows(p, depth + 1), ...(p.surfaces ?? []).filter((s) => s.shown).flatMap((s) => surfaceRows(p, s, depth + 1)));
   }
   return out;
@@ -1989,7 +1993,7 @@ function bodyRows(p, depth) {
     b.setAttribute("aria-expanded", open);
     kindIcon(b, "i-body", "Body");
     b.insertAdjacentHTML("afterbegin", TWISTY);
-    return [withPlay(b, p.path, body.name, body.steps, body.name, depth), ...(open ? body.steps.flatMap((id) => featureRows(p, byId.get(id), depth + 1)) : [])];
+    return [withEye(withPlay(b, p.path, body.name, body.steps, body.name, depth), key, body.name), ...(open ? body.steps.flatMap((id) => featureRows(p, byId.get(id), depth + 1)) : [])];
   });
 }
 /** An icon before a row's name that says what kind of thing it is. */
@@ -2092,13 +2096,16 @@ function placeRow(path, type, depth) {
   const b = row(leafName(path), type, false, () => toggleFold(path));
   b.classList.add("place");
   b.title = path;
-  indent(b, depth);
   b.setAttribute("aria-expanded", open);
   kindIcon(b, "i-assembly", "Assembly");
   b.insertAdjacentHTML("afterbegin", TWISTY);
   b.onpointerenter = () => setHoveredPart(path);
   b.onpointerleave = () => setHoveredPart(null);
-  return b;
+  const el = document.createElement("div");
+  el.className = "item";
+  indent(el, depth);
+  el.append(b);
+  return withEye(el, path, leafName(path));
 }
 function renderDesign() {
   $("parts").hidden = !model;
@@ -2379,13 +2386,64 @@ function setHoveredPart(path) {
 function paintParts() {
   const previewing = previewStep !== null || peek !== null;
   for (const [path, p] of parts) {
-    p.edges.visible = !previewing;
-    p.mesh.visible = (previewStep === null || path !== selectedPart) && contextObject?.userData.path !== path;
+    const off = partHidden(path);
+    showBodies(p);
+    p.edges.visible = !previewing && !off;
+    p.mesh.visible = !off && (previewStep === null || path !== selectedPart) && contextObject?.userData.path !== path;
     p.mesh.material = previewing ? ghostMaterial
       : path === selectedPart ? selectedMaterial
       : hoveredPart !== null && (path === hoveredPart || path.startsWith(`${hoveredPart}/`)) ? hoverPartMaterial
       : partMaterial;
   }
+  for (const s of sheets) s.group.visible = !partHidden(s.path);
+}
+/** Hidden by its own eye or a place's above it, or with all its bodies hidden. */
+function partHidden(path) {
+  const segs = path.split("/");
+  if (segs.some((_, i) => hiddenKeys.has(segs.slice(0, i + 1).join("/")))) return true;
+  const bodies = parts.get(path)?.info.bodies ?? [];
+  return bodies.length > 0 && bodies.every((b) => hiddenKeys.has(`${path}#${b.name}`));
+}
+/** Drops a part's hidden bodies from its mesh, lines and edge picking: their triangles collapse to a point, so face indices hold. */
+function showBodies(p) {
+  const hidden = p.info.bodies.filter((b) => hiddenKeys.has(`${p.info.path}#${b.name}`));
+  const key = hidden.map((b) => b.name).join("\n");
+  if (key === p.hiddenFaces) return;
+  p.hiddenFaces = key;
+  const faces = new Set(hidden.flatMap((b) => b.faces ?? []));
+  p.hiddenEdges = new Set(hidden.flatMap((b) => b.edges ?? []));
+  const ix = p.baseIndex.slice(), shown = [];
+  for (let g = 0; g < p.groups.length; g += 3) {
+    if (!faces.has(p.groups[g + 2])) {
+      shown.push(p.groups[g], p.groups[g + 1], p.groups[g + 2]);
+      continue;
+    }
+    for (let t = p.groups[g] * 3, end = t + p.groups[g + 1] * 3; t < end; t += 3) ix[t + 1] = ix[t + 2] = ix[t];
+  }
+  p.geometry.index.array.set(ix);
+  p.geometry.index.needsUpdate = true;
+  p.edges.geometry.dispose();
+  p.edges.geometry = faceLines(p.geometry, shown);
+}
+/** An eye button that hides or shows a tree item in the view. */
+function withEye(el, key, label) {
+  const off = hiddenKeys.has(key);
+  const eye = document.createElement("button");
+  eye.type = "button";
+  eye.className = "icon eye";
+  eye.setAttribute("aria-pressed", String(off));
+  eye.setAttribute("aria-label", `${off ? "Show" : "Hide"} ${label}`);
+  eye.title = off ? "Show" : "Hide";
+  eye.innerHTML = '<svg class="off"><use href="#i-eye"/></svg><svg class="on"><use href="#i-eye-off"/></svg>';
+  eye.onclick = () => {
+    if (off) hiddenKeys.delete(key);
+    else hiddenKeys.add(key);
+    paintParts();
+    renderDesign();
+  };
+  el.classList.toggle("hidden-item", off);
+  el.append(eye);
+  return el;
 }
 async function showSource(src) {
   const box = $("source");

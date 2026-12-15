@@ -346,6 +346,8 @@ button { font: inherit; color: inherit; }
 .item:hover .icon, .item .icon:focus-visible, .item .icon[aria-pressed="true"] { opacity: 1; }
 .item .icon .on, .item .icon[aria-pressed="true"] .off { display: none; }
 .item .icon[aria-pressed="true"] .on { display: block; }
+.item .icon.eye[aria-pressed="true"] { background: var(--panel); }
+.item.hidden-item .row { opacity: 0.5; }
 #parts .kind { width: 14px; height: 14px; flex: none; color: var(--muted); }
 #parts .row[aria-current="true"] .kind { color: inherit; }
 #gizmo { position: absolute; top: var(--s3); right: var(--s3); width: 112px; height: 112px; }

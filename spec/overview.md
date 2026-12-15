@@ -281,6 +281,8 @@
 - the model tree floats over the view's top left with no panel behind it, each row on its own background: a placed sub-assembly folds its parts, a part its bodies, a body its features; a file of one part opens on it, and a part of one body on that body; everything else starts folded
 - each row starts with an icon of its kind: assembly, part, body, or the feature's op; a sub-assembly or a placed part also shows its type, and hovering one tints all its parts
 - selecting a part row tints it in the view; hovering it tints it lighter; the grounded part has a pin icon
+- a sub-assembly, part or body row has an eye button that hides it in the view, and in picking, edge measuring and the section; a hidden row is dimmed and keeps its eye shown; what is hidden stays with its tab through rebuilds
+- `model.json` lists each body's `faces` and `edges`, indices in the part's `faces` and mesh `edges`; the viewer hides a body by collapsing its faces' triangles, so face indices hold
 - every feature is a row, named transforms and unnamed ones alike, in build order, named by its feature name
 - a feature folds over what it is made from: a boolean's tool features, its surface, then its sketches; a surface folds over what it is made from: for a cut or union, its surfaces, then a cut's tool features, then its sketches; all start folded
 - a sketch is named by its role, `profile`, `section`, `rail`, `spine` or `guide`, numbered where there are several; a multiSection's curve taken by `onEdge` shows as those edges, with the multiSection's source line; an embossed sketch shows as it lies on its face

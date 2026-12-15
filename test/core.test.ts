@@ -1624,6 +1624,9 @@ test("a part's bodies each list their own features, and a body must be one solid
   assert.deepEqual(p.bodies.map((b) => [b.name, b.steps.map(name)]), [["base", ["base"]], ["post", ["post", "translate1"]]]);
   assert.deepEqual(p.steps.find((s) => s.name === "post")!.dir, [0, 0, 1]);
   assert.ok(p.faces.some((f) => f.id === "post.top") && p.faces.some((f) => f.id === "base.top"));
+  const [base, post] = p.bodies.map((b) => b.faces.map((i) => p.faces[i]!.name));
+  assert.ok(base!.length === 6 && base!.every((f) => f.startsWith("base.")) && post!.length === 3 && post!.every((f) => f.startsWith("post.")));
+  assert.deepEqual(p.bodies.map((b) => b.edges.length), [12, 2]);
   const split = part("Split", () => box(4, 4, 1).union(box(4, 4, 1).translate(10, 0, 0)));
   await assert.rejects(build(split()), (e: CadError) => e.code === "NOT_ONE_SOLID");
 });
