@@ -15,7 +15,7 @@ import {
 const HASH_BOUND = 2147483647;
 const CREASE_DEG = 28; // a mesh body's listed face runs on across folds gentler than this, as the viewer draws its lines
 /** The display mesh's tolerances, in mm and radians; volumes are measured on it too. */
-const MESH = { linearDeflection: 0.05, angularDeflection: 0.3 };
+export const MESH = { linearDeflection: 0.05, angularDeflection: 0.3 };
 const DEG = Math.PI / 180;
 /** Tolerances for meshing a solid into a mesh body's boolean: finer than the display, so a hole stays round. */
 const FINE = { linearDeflection: 0.01, angularDeflection: 0.1 };

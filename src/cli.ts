@@ -7,7 +7,7 @@ import { registerHooks } from "node:module";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { build, CadError, FEATURES_VERSION, getKernel, type BuildOutput, type KeptFeature, type MeshData, type Model, type PartBuild, type PartStore } from "./eval.ts";
+import { build, CadError, FEATURES_VERSION, getKernel, MESH, type BuildOutput, type KeptFeature, type MeshData, type Model, type PartBuild, type PartStore } from "./eval.ts";
 import { ABSENT, buildDir, digest, ensureDir, isFresh, resolveShelf, sharedBuildDir, shadows, toolDigest, type BuildInputs } from "./fs.ts";
 import type { ShapeHandle } from "occt-wasm";
 import { isInstance, originOf, STEP_FILE, stepEntry, type Instance, type Solid } from "./lang.ts";
@@ -343,6 +343,20 @@ function pick(out: BuildOutput, part?: string) {
   return getKernel().then((k) => k.makeCompound([...out.shapes.values()]));
 }
 
+/** Binary STL of a mesh, so the file has the same triangles as the display. */
+function stl({ positions: p, indices: ix }: { positions: ArrayLike<number>; indices: ArrayLike<number> }) {
+  const n = ix.length / 3, buf = Buffer.alloc(84 + 50 * n);
+  buf.writeUInt32LE(n, 80);
+  for (let t = 0; t < n; t++) {
+    const [a, b, c] = [0, 1, 2].map((j) => [0, 1, 2].map((i) => p[3 * ix[3 * t + j]! + i]!));
+    const u = a!.map((v, i) => b![i]! - v), w = a!.map((v, i) => c![i]! - v);
+    const nx = u[1]! * w[2]! - u[2]! * w[1]!, ny = u[2]! * w[0]! - u[0]! * w[2]!, nz = u[0]! * w[1]! - u[1]! * w[0]!;
+    const len = Math.hypot(nx, ny, nz) || 1;
+    [nx / len, ny / len, nz / len, ...a!, ...b!, ...c!].forEach((v, i) => buf.writeFloatLE(v, 84 + 50 * t + 4 * i));
+  }
+  return buf;
+}
+
 /** STEP with names: one part named by its path, or an assembly named `top` with a component per part path. */
 function namedStep(k: Awaited<ReturnType<typeof getKernel>>, out: BuildOutput, top: string, part?: string) {
   const entries: [string, ShapeHandle][] = part ? [[part, out.shapes.get(part)!]] : [...out.shapes];
@@ -477,7 +491,7 @@ async function main() {
     case "export": {
       if (!o.out) throw new CadError("MISSING_OUT", "export needs --out file.step or file.stl");
       const shape = await pick(out, o.part);
-      if (o.out.endsWith(".stl")) writeFileSync(o.out, k.exportStl(shape));
+      if (o.out.endsWith(".stl")) writeFileSync(o.out, stl(k.meshShape(shape, MESH)));
       else if (STEP_FILE.test(o.out)) writeFileSync(o.out, namedStep(k, out, root.typeName, o.part));
       else throw new CadError("BAD_FORMAT", "Use a .step, .stp or .stl file name");
       print({ ok: true, file: o.out });
