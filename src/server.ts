@@ -5,7 +5,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { constants as osConstants, homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { AGENT_INFO, AGENTS, AgentRunner, type Catalog, cliCommand, installedAgents, INTRO, missingAgent, reloadPath } from "./agent.ts";
+import { AGENT_INFO, AGENTS, AgentRunner, type Catalog, chatMessages, cliCommand, installedAgents, INTRO, missingAgent, reloadPath } from "./agent.ts";
 import { saveAgent, saveModel } from "./config.ts";
 import type { FaceInfo, Model } from "./eval.ts";
 import { buildDir, ensureDir, isFresh } from "./fs.ts";
@@ -53,6 +53,7 @@ interface Feedback {
   pose?: string;
   section?: string;
   screenshot?: string;
+  marked?: boolean; // the screenshot has pins or strokes
   photo?: string; // the reference image's block of the prompt
 }
 
@@ -437,6 +438,16 @@ export async function serve(o: {
     if (r.cut) return `[${r.n}] part=${r.part} (${part?.type ?? "?"}) inside the part, on the section plane${point}`;
     return `[${r.n}] part=${r.part} (${part?.type ?? "?"}) face=${r.face} surface=${face?.surface ?? "?"} source=${src}${point}`;
   };
+  /** One message's block of the prompt; chatMessages reads it back for the chat. */
+  const message = (f: Feedback) => {
+    const lines = [`Viewing: ${f.entry ?? "no file yet"}`, `Person said: ${JSON.stringify(f.text)}`];
+    if (f.photo) lines.push(f.photo);
+    if (f.section) lines.push(f.section);
+    if (f.pose) lines.push(`They moved joints in the viewer, without changing the source. Points and the screenshot use this pose: --pose ${f.pose}`);
+    if (f.refs.length) lines.push("They pointed at (tokens like [1] in the text refer to these):", ...f.refs);
+    if (f.screenshot) lines.push(`Screenshot of what they see${f.marked ? ", with their pins and strokes" : ""}: ${f.screenshot}`);
+    return lines.join("\n");
+  };
   const prompt = (batch: Feedback[], fresh: boolean) => {
     const cli = cliCommand();
     const intro = fresh
@@ -446,16 +457,7 @@ export async function serve(o: {
         `Use \`${cli} render <entry>\` to see the result, add \`--labels\` to number each face and get its name, and use\`${cli} show --part P --face F --message M\` ` +
         `to point at geometry when you ask the person something. Commands that build take \`--pose joint=value,...\`. Reply in the person's language, briefly.\n\n`
       : "";
-    const body = batch.map((f) => {
-      const lines = [`Viewing: ${f.entry ?? "no file yet"}`, `Person said: ${JSON.stringify(f.text)}`];
-      if (f.photo) lines.push(f.photo);
-      if (f.section) lines.push(f.section);
-      if (f.pose) lines.push(`They moved joints in the viewer, without changing the source. Points and the screenshot use this pose: --pose ${f.pose}`);
-      if (f.refs.length) lines.push("They pointed at (tokens like [1] in the text refer to these; each stays until they remove it, so some may be from earlier messages):", ...f.refs);
-      if (f.screenshot) lines.push(`Screenshot of what they see: ${f.screenshot}`);
-      return lines.join("\n");
-    });
-    return intro + body.join("\n\n");
+    return intro + batch.map(message).join("\n\n");
   };
   const flush = async () => {
     if (agent.running || queue.length === 0) return;
@@ -561,6 +563,11 @@ export async function serve(o: {
           if (!target || !inside(resolve(PHOTOS), target) || !existsSync(target)) return json(res, { error: "Not found" }, 404);
           res.writeHead(200, { "content-type": /\.png$/i.test(target) ? "image/png" : "image/jpeg", "cache-control": "no-store" });
           return res.end(readFileSync(target));
+        }
+        if (path === "/shot") {
+          const name = url.searchParams.get("name") ?? "";
+          if (!root || !/^[\w-]+\.png$/.test(name)) return json(res, { error: "Not found" }, 404);
+          return file(res, resolve(".vibecad/feedback", name));
         }
         if (path === "/dirs") {
           const asked = url.searchParams.get("path");
@@ -709,7 +716,6 @@ export async function serve(o: {
         if (photoName && !photo) return json(res, { error: "That image is no longer in the project." }, 400);
         if (!entry && !photo) return json(res, { error: "Open a file first" }, 409);
         const added = (Array.isArray(b.photos) ? b.photos : []).filter((name: unknown) => readPhoto(name)) as string[];
-        const attached = Array.isArray(b.attached) && b.attached.some((name: unknown) => readPhoto(name)); // sent before, still by the message box
         const text = String(b.text ?? "").trim();
         // The person's changed dims, by image: saved before the turn so the agent reads them.
         const edited: string[] = [];
@@ -729,7 +735,7 @@ export async function serve(o: {
         // Described now: the model may be a different file by the time the turn starts.
         const feedback: Feedback = { text, refs: entry ? refs.map(describeRef) : [] };
         if (entry) feedback.entry = entry;
-        if (photo || added.length || attached || edited.length) {
+        if (photo || added.length || edited.length) {
           // Every image of the file goes along: they show one object from different sides.
           const file = photo ? photo.entry : entry;
           const photos = listPhotos().filter((x) => x.name === photoName || added.includes(x.name) || edited.includes(x.name) || (file && x.entry === file))
@@ -748,12 +754,10 @@ export async function serve(o: {
           ensureDir(".vibecad/feedback");
           feedback.screenshot = `.vibecad/feedback/${Date.now()}-${id}.png`;
           writeFileSync(feedback.screenshot, Buffer.from(b.screenshot.slice(22), "base64"));
+          feedback.marked = b.marked === true;
         }
         queue.push(feedback);
-        const said = text
-          || (added.length ? `Model from ${added.length === 1 ? added[0] : `${added.length} images`}`
-            : `Dimensions on ${edited.length === 1 ? edited[0] : `${edited.length} images`}`);
-        say({ role: "user", kind: "text", text: said, refs: refs.length });
+        for (const m of chatMessages(message(feedback))) say({ ...m });
         status();
         void flush();
         return json(res, { ok: true });

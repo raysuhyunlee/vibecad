@@ -277,7 +277,6 @@
 - speech never leaves the machine: the window records it, and the server transcribes it with Whisper in the OS language, with each word's time; a pin goes after the words said before it
 - the speech model, about 260 MB, downloads into `~/.vibecad/models` on first use; it loads while the person talks
 - sending carries text, face ids, source lines, 3D points and a screenshot
-- pins and strokes stay after sending and go with every message until the person removes them, or `Esc` clears them; a pin whose face a rebuild removed goes too
 - the agent edits the source, the preview rebuilds on save, changed faces glow
 - the agent points back with `vibecad show`
 - the model tree floats over the view's top left with no panel behind it, each row on its own background: a placed sub-assembly folds its parts, a part its bodies, a body its features; a file of one part opens on it, and a part of one body on that body; everything else starts folded
@@ -306,7 +305,7 @@
 - `kind` is `length` (a to b, the default), `diameter` (c the center and r the radius, no a or b; an older a and b across the circle read as its center and radius), `radius` (a the center, b on the arc, where it shows) or `angle` (c the vertex, a and b on each ray); values are mm, or degrees for an angle
 - a dim with `value: null` is the agent asking; a number is the person's, measured on the object or meant on a sketch, and wins over the image
 - an end point need not be exact: the label and the value carry the meaning
-- the person adds images, several at once, by the button or a drop on the view, the model or the images alike; adding starts no turn and shows the image browser: the images wait as thumbnails above the message box, to open or leave out, and go with the next message, which needs no text; they stay there after sending and go with every message until left out
+- the person adds images, several at once, by the button or a drop on the view, the model or the images alike; adding starts no turn and shows the image browser: the images wait as thumbnails above the message box, to open or leave out, and go with the next message, which needs no text
 - with them the agent models a draft in `entry` with every dimension a named param, marks guessed ones `// estimated`, and asks for the dims it needs, each once, on the image that shows it best, with end points on the features themselves even when dims crowd
 - the agent asks in rounds, the most important first; it never changes or removes a value the person gave
 - a bar at the bottom of the view switches between the model and the image browser, `I` too; it shows once the file has an image; switching files goes back to the model
@@ -322,7 +321,7 @@
 - an angle is an arc between its rays, its label outside the arc; when the label does not fit, it goes beyond one end and the arc runs on to it; the arc grows to clear other labels, and rays reach it with extension lines
 - the person draws lengths; the agent may ask any kind
 - the person's unsent dims stay with their image when another opens, and go with the next message
-- every message sent with an image open or by the message box, or with changed dims lists all the images of its file with their dims, as views of one object; sending saves the person's dims first, and needs no text when they changed
+- every message sent with an image open, added, or with changed dims lists all the images of its file with their dims, as views of one object; sending saves the person's dims first, and needs no text when they changed
 - an update from the agent keeps the person's unsent edits
 
 ## editing surfaces
@@ -379,6 +378,7 @@
 - one session per agent per git branch, in gitignored `.vibecad/sessions.json`
 - a session is a disposable cache: durable decisions live in code, commits and `AGENTS.md`
 - the chat is read back from the agent's own transcript: opening a project shows its current session's conversation
+- a sent message shows what went with it, also when read back: the screenshot when it has pins or strokes, and thumbnails of the images added, open or with changed dims; a click shows one large; an image deleted from the project no longer shows
 - the history button lists the project's past sessions, newest first, titled by their first message; opening one continues it from the next turn
 - vibecad's sessions are the transcripts whose first prompt starts with its intro, so the person's own sessions in the folder stay out
 - claude's transcripts are under `~/.claude/projects/`; codex's are under `$CODEX_HOME` (default `~/.codex`) `/sessions/`, matched to the project by the cwd they record
@@ -467,4 +467,4 @@
 - 2026-12-08: a boolean merges faces on one surface, and a mesh body lists and picks its faces split at folds, not by name
 - 2026-12-08: the viewer draws a part's lines where its listed faces meet, so a plane running smoothly into a fillet shows its edge
 - 2026-12-08: add the section view: one clipping plane with a hatched cap, whose cut edges measure
-- 2026-12-21: pins, strokes and added images stay after sending, until the person removes them
+- 2026-12-21: chat messages show the images, pins and strokes sent with them

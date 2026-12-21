@@ -108,8 +108,7 @@ const LAST_OPENED = "vibecad.lastOpened";
 // The open reference image. edited and removed hold the person's unsent changes, by dim id.
 const photo = { name: null, doc: null, edited: new Set(), removed: new Set(), drag: null };
 let photoList = []; // { name, entry } of every image in the project
-const added = new Set(); // images added since the last send; they go with the next message as new
-const sent = new Set(); // added images already sent; they stay by the message box and go with every message
+const added = new Set(); // images added since the last send; they go with the next message
 const drafts = new Map(); // name -> { dims, edited, removed }: unsent dims of images not open
 let view = "model"; // "model" or "images", the image browser
 let lastPhoto = null; // the image to reopen when going back to the images
@@ -2716,7 +2715,6 @@ function applyProject(e) {
     opened.entry = null;
     closePhoto();
     added.clear();
-    sent.clear();
     drafts.clear();
   }
   opened = { ...opened, root: e.root, name: e.name, files: e.files, truncated: e.truncated };
@@ -2920,7 +2918,6 @@ async function deletePhoto(name) {
   if (!res.ok) return showBanner({ message: (await res.json()).error });
   photoList = photoList.filter((p) => p.name !== name);
   added.delete(name);
-  sent.delete(name);
   drafts.delete(name);
   if (lastPhoto === name) lastPhoto = null;
   renderAdded();
@@ -2963,7 +2960,7 @@ function closePhoto() {
 /** The agent rewrote the image's json: take it, keeping the person's unsent edits. */
 async function photosChanged(e) {
   photoList = e.photos;
-  for (const set of [added, sent]) for (const name of set) if (!photoList.some((p) => p.name === name)) set.delete(name);
+  for (const name of added) if (!photoList.some((p) => p.name === name)) added.delete(name);
   renderAdded();
   for (const name of drafts.keys()) if (!photoList.some((p) => p.name === name)) drafts.delete(name);
   const open = photoList.find((p) => p.name === photo.name);
@@ -3161,12 +3158,12 @@ function renderPhoto() {
   svg.addEventListener("pointerup", finish);
   svg.addEventListener("pointercancel", finish);
 }
-const namesHere = (has) => photoList.filter((p) => p.entry === opened.entry && has(p.name)).map((p) => p.name);
-/** The new images of the file on screen, which go with the next message. */
-const addedHere = () => namesHere((name) => added.has(name));
-/** The images by the message box: the new ones and those sent before. */
+/** The added images of the file on screen, which go with the next message. */
+function addedHere() {
+  return photoList.filter((p) => added.has(p.name) && p.entry === opened.entry).map((p) => p.name);
+}
 function renderAdded() {
-  const names = namesHere((name) => added.has(name) || sent.has(name));
+  const names = addedHere();
   $("added").replaceChildren(...names.map((name) => {
     const box = document.createElement("div");
     box.className = "thumb";
@@ -3181,11 +3178,10 @@ function renderAdded() {
     const drop = document.createElement("button");
     drop.type = "button";
     drop.className = "icon";
-    drop.title = drop.ariaLabel = `Leave ${name} out of the next messages`;
+    drop.title = drop.ariaLabel = `Leave ${name} out of the next message`;
     drop.innerHTML = '<svg><use href="#i-x"/></svg>';
     drop.onclick = () => {
       added.delete(name);
-      sent.delete(name);
       renderAdded();
     };
     box.append(open, drop);
@@ -3241,12 +3237,40 @@ $("all-photos").onclick = () => {
 $("photo-send").onclick = () => send();
 
 // --- Conversation -----------------------------------------------------------
+/** An image that went with a message; a click shows it large. One deleted since shows nothing. */
+function sentImage(src, label, kind) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = kind;
+  b.title = b.ariaLabel = label;
+  const img = document.createElement("img");
+  img.alt = "";
+  img.onerror = () => b.remove();
+  img.src = src;
+  b.append(img);
+  b.onclick = () => {
+    $("sent-image").querySelector("img").src = src;
+    $("sent-image").showModal();
+  };
+  return b;
+}
+$("sent-image").onclick = () => $("sent-image").close();
 function addMessage(m) {
   const log = $("log");
   const el = document.createElement("div");
   el.className = `msg ${m.role === "user" ? "user" : m.kind}`;
   el.textContent = m.text;
   if (m.kind === "tool") el.title = m.text;
+  const images = [
+    ...(m.shot ? [sentImage(`/shot?name=${encodeURIComponent(m.shot)}`, "Your pins and strokes", "shot")] : []),
+    ...(m.photos ?? []).map((name) => sentImage(photoUrl(name), name, "photo")),
+  ];
+  if (images.length) {
+    const box = document.createElement("div");
+    box.className = "sent";
+    box.append(...images);
+    el.prepend(box);
+  }
   log.append(el);
   log.scrollTop = log.scrollHeight;
 }
@@ -3582,25 +3606,22 @@ function payload() {
   }
   return out;
 }
-/** Sends the draft. Pins, added images and an open one go along, the open one with the person's dims when they changed; pins and images stay until removed. */
+/** Sends the draft. Added images and an open one go along, the open one with the person's dims when they changed. */
 async function send() {
   const text = input.value.trim();
   const changed = dimsChanged();
   const images = addedHere();
-  const attached = namesHere((name) => sent.has(name));
   if (!opened.entry && !photo.name) return;
   if (!text && !changed.length && !images.length) return;
   const body = { text, refs: payload(), pose: movedJoints(), ...(model && { screenshot: screenshot() }) };
+  if (refs.length) body.marked = true;
   if (section && model) body.section = { normal: sectionPlane.normal.toArray(), point: sectionPlane.coplanarPoint(new THREE.Vector3()).toArray() };
   if (photo.name) body.photo = { name: photo.name };
   if (changed.length) body.dims = Object.fromEntries(changed.map((name) => [name, name === photo.name ? photo.doc.dims : drafts.get(name).dims]));
   if (images.length) body.photos = images;
-  if (attached.length) body.attached = attached;
   input.value = "";
-  for (const name of images) {
-    added.delete(name);
-    sent.add(name);
-  }
+  clearRefs();
+  for (const name of images) added.delete(name);
   renderAdded();
   const res = await fetch("/feedback", { method: "POST", body: JSON.stringify(body) });
   if (res.ok) {
@@ -3612,7 +3633,7 @@ async function send() {
     updateSend();
   }
   if (!res.ok) {
-    for (const name of images) if (sent.delete(name)) added.add(name);
+    for (const name of images) added.add(name);
     renderAdded();
   }
   if (!res.ok) {
@@ -3755,7 +3776,7 @@ function cancelListening() {
 $("mic").onclick = () => (listening ? stopListening() : startListening());
 
 // --- Keyboard ---------------------------------------------------------------
-const typing = () => document.activeElement === input || ["number", "text", "textarea"].includes(document.activeElement?.type) || $("picker").open || $("call-edit").open;
+const typing = () => document.activeElement === input || ["number", "text", "textarea"].includes(document.activeElement?.type) || $("picker").open || $("call-edit").open || $("sent-image").open;
 addEventListener("keydown", (e) => {
   if (!$("file-menu").hidden && e.key === "Escape") return hideFileMenu();
   if (!$("agent-menu").hidden && e.key === "Escape") return hideAgentMenu();
