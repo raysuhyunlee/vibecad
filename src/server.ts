@@ -451,7 +451,7 @@ export async function serve(o: {
       if (f.photo) lines.push(f.photo);
       if (f.section) lines.push(f.section);
       if (f.pose) lines.push(`They moved joints in the viewer, without changing the source. Points and the screenshot use this pose: --pose ${f.pose}`);
-      if (f.refs.length) lines.push("They pointed at (tokens like [1] in the text refer to these):", ...f.refs);
+      if (f.refs.length) lines.push("They pointed at (tokens like [1] in the text refer to these; each stays until they remove it, so some may be from earlier messages):", ...f.refs);
       if (f.screenshot) lines.push(`Screenshot of what they see: ${f.screenshot}`);
       return lines.join("\n");
     });
@@ -709,6 +709,7 @@ export async function serve(o: {
         if (photoName && !photo) return json(res, { error: "That image is no longer in the project." }, 400);
         if (!entry && !photo) return json(res, { error: "Open a file first" }, 409);
         const added = (Array.isArray(b.photos) ? b.photos : []).filter((name: unknown) => readPhoto(name)) as string[];
+        const attached = Array.isArray(b.attached) && b.attached.some((name: unknown) => readPhoto(name)); // sent before, still by the message box
         const text = String(b.text ?? "").trim();
         // The person's changed dims, by image: saved before the turn so the agent reads them.
         const edited: string[] = [];
@@ -728,7 +729,7 @@ export async function serve(o: {
         // Described now: the model may be a different file by the time the turn starts.
         const feedback: Feedback = { text, refs: entry ? refs.map(describeRef) : [] };
         if (entry) feedback.entry = entry;
-        if (photo || added.length || edited.length) {
+        if (photo || added.length || attached || edited.length) {
           // Every image of the file goes along: they show one object from different sides.
           const file = photo ? photo.entry : entry;
           const photos = listPhotos().filter((x) => x.name === photoName || added.includes(x.name) || edited.includes(x.name) || (file && x.entry === file))
