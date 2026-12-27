@@ -147,7 +147,9 @@ test("codex lists this folder's vibecad sessions and loads their conversation", 
     user(`${INTRO} Etc.\n\nViewing: main.cad.ts\nPerson said: "make it taller"`) +
     line({ type: "event_msg", payload: { type: "item_completed", item: { type: "CommandExecution", command: ["/bin/zsh", "-lc", "cat main.cad.ts"] } } }) +
     line({ type: "event_msg", payload: { type: "item_completed", item: { type: "FileChange" } } }) +
-    line({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done." }] } }));
+    line({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done." }] } }) +
+    user('Viewing: main.cad.ts\nPerson said: "like [1]"\n- refs/side.jpg (10x10 px), dims in refs/side.json (new, open on screen)\n- refs/top.jpg (10x10 px), dims in refs/top.json\n' +
+      'Screenshot of what they see, with their pins and strokes: .vibecad/feedback/5-1.png\n\nViewing: main.cad.ts\nPerson said: ""\n- refs/top.jpg (10x10 px), dims in refs/top.json (new)\nScreenshot of what they see: .vibecad/feedback/6-2.png'));
   writeFileSync(join(day, "rollout-b-mine.jsonl"), meta("mine", process.cwd()) + user("a terminal session"));
   writeFileSync(join(day, "rollout-c-other.jsonl"), meta("other", "/elsewhere") + user(`${INTRO}\nPerson said: "x"`));
   const saved = process.env.CODEX_HOME;
@@ -156,7 +158,10 @@ test("codex lists this folder's vibecad sessions and loads their conversation", 
     assert.deepEqual(codexHistory.list().map((s) => [s.id, s.title]), [["s1", "make it taller"]]);
     assert.deepEqual(codexHistory.load("s1").map((m) => [m.role, m.kind, m.text]), [
       ["user", "text", "make it taller"], ["agent", "tool", "cat main.cad.ts"], ["agent", "tool", "Edit files"], ["agent", "text", "Done."],
+      ["user", "text", "like [1]"], ["user", "text", "Model from top"],
     ]);
+    // What went with a message comes back with it, and an unmarked screenshot stays out.
+    assert.deepEqual(codexHistory.load("s1").slice(-2).map((m) => [m.photos, m.shot]), [[["side"], "5-1.png"], [["top"], undefined]]);
   } finally {
     if (saved === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = saved;

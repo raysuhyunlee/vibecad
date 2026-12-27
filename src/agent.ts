@@ -27,7 +27,15 @@ export interface PastSession {
   title: string;
   updated: number;
 }
-export type ChatMessage = { role: "user" | "agent"; kind: "text" | "tool"; text: string };
+export interface ChatMessage {
+  role: "user" | "agent";
+  kind: "text" | "tool";
+  text: string;
+  /** The reference images the person added, had open or put dims on. */
+  photos?: string[];
+  /** The file name of the screenshot with their pins and strokes. */
+  shot?: string;
+}
 
 interface History {
   /** vibecad's past sessions for the working directory, newest first. */
@@ -66,6 +74,21 @@ export function cliCommand() {
 /** What the person said in one prompt: the prompt quotes each message as JSON. */
 function said(prompt: string) {
   return [...prompt.matchAll(/^Person said: (".*")$/gm)].map((m) => JSON.parse(m[1]!) as string).filter(Boolean);
+}
+/** One prompt's messages as the chat shows them, with the images and marks that went along. */
+export function chatMessages(prompt: string): ChatMessage[] {
+  return prompt.split(/^(?=Person said: ")/m).flatMap((block) => {
+    const words = block.match(/^Person said: (".*")$/m);
+    if (!words) return [];
+    const tagged = [...block.matchAll(/^- refs\/.*, dims in refs\/([^/]+)\.json \((.+)\)$/gm)].map((m) => ({ name: m[1]!, tags: m[2]!.split(", ") }));
+    const having = (tag: string) => tagged.filter((p) => p.tags.includes(tag)).map((p) => p.name);
+    const count = (names: string[]) => (names.length === 1 ? names[0] : `${names.length} images`);
+    const added = having("new"), photos = tagged.map((p) => p.name);
+    const shot = block.match(/^Screenshot of what they see, with their pins and strokes: .*?([\w-]+\.png)$/m)?.[1];
+    const text = (JSON.parse(words[1]!) as string)
+      || (added.length ? `Model from ${count(added)}` : `Dimensions on ${count(having("dims changed"))}`);
+    return [{ role: "user" as const, kind: "text" as const, text, ...(photos.length && { photos }), ...(shot && { shot }) }];
+  });
 }
 
 // Claude keeps each session at ~/.claude/projects/<cwd with every other character as "-">/<id>.jsonl.
@@ -109,7 +132,7 @@ const claudeHistory: History = {
       if (e.isSidechain) continue;
       const content = e.message?.content;
       if (e.type === "user" && typeof content === "string") {
-        for (const text of said(content)) out.push({ role: "user", kind: "text", text });
+        out.push(...chatMessages(content));
       } else if (e.type === "assistant" && Array.isArray(content)) {
         for (const b of content) {
           if (b.type === "text" && b.text) out.push({ role: "agent", kind: "text", text: b.text });
@@ -181,7 +204,8 @@ export const codexHistory: History = {
       const p = e.payload ?? {};
       if (e.type === "response_item" && p.type === "message") {
         const text = textOf(p.content);
-        if (p.role === "user" && text.startsWith(INTRO)) for (const t of said(text)) out.push({ role: "user", kind: "text", text: t });
+        // Only a session's first prompt has the intro.
+        if (p.role === "user" && (text.startsWith(INTRO) || /^Viewing: .*\nPerson said: "/.test(text))) out.push(...chatMessages(text));
         if (p.role === "assistant" && text) out.push({ role: "agent", kind: "text", text });
       } else if (e.type === "event_msg" && p.type === "item_completed") {
         const item = p.item ?? {};

@@ -3237,12 +3237,40 @@ $("all-photos").onclick = () => {
 $("photo-send").onclick = () => send();
 
 // --- Conversation -----------------------------------------------------------
+/** An image that went with a message; a click shows it large. One deleted since shows nothing. */
+function sentImage(src, label, kind) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = kind;
+  b.title = b.ariaLabel = label;
+  const img = document.createElement("img");
+  img.alt = "";
+  img.onerror = () => b.remove();
+  img.src = src;
+  b.append(img);
+  b.onclick = () => {
+    $("sent-image").querySelector("img").src = src;
+    $("sent-image").showModal();
+  };
+  return b;
+}
+$("sent-image").onclick = () => $("sent-image").close();
 function addMessage(m) {
   const log = $("log");
   const el = document.createElement("div");
   el.className = `msg ${m.role === "user" ? "user" : m.kind}`;
   el.textContent = m.text;
   if (m.kind === "tool") el.title = m.text;
+  const images = [
+    ...(m.shot ? [sentImage(`/shot?name=${encodeURIComponent(m.shot)}`, "Your pins and strokes", "shot")] : []),
+    ...(m.photos ?? []).map((name) => sentImage(photoUrl(name), name, "photo")),
+  ];
+  if (images.length) {
+    const box = document.createElement("div");
+    box.className = "sent";
+    box.append(...images);
+    el.prepend(box);
+  }
   log.append(el);
   log.scrollTop = log.scrollHeight;
 }
@@ -3586,6 +3614,7 @@ async function send() {
   if (!opened.entry && !photo.name) return;
   if (!text && !changed.length && !images.length) return;
   const body = { text, refs: payload(), pose: movedJoints(), ...(model && { screenshot: screenshot() }) };
+  if (refs.length) body.marked = true;
   if (section && model) body.section = { normal: sectionPlane.normal.toArray(), point: sectionPlane.coplanarPoint(new THREE.Vector3()).toArray() };
   if (photo.name) body.photo = { name: photo.name };
   if (changed.length) body.dims = Object.fromEntries(changed.map((name) => [name, name === photo.name ? photo.doc.dims : drafts.get(name).dims]));
@@ -3747,7 +3776,7 @@ function cancelListening() {
 $("mic").onclick = () => (listening ? stopListening() : startListening());
 
 // --- Keyboard ---------------------------------------------------------------
-const typing = () => document.activeElement === input || ["number", "text", "textarea"].includes(document.activeElement?.type) || $("picker").open || $("call-edit").open;
+const typing = () => document.activeElement === input || ["number", "text", "textarea"].includes(document.activeElement?.type) || $("picker").open || $("call-edit").open || $("sent-image").open;
 addEventListener("keydown", (e) => {
   if (!$("file-menu").hidden && e.key === "Escape") return hideFileMenu();
   if (!$("agent-menu").hidden && e.key === "Escape") return hideAgentMenu();

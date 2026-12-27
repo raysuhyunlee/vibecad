@@ -378,6 +378,7 @@
 - one session per agent per git branch, in gitignored `.vibecad/sessions.json`
 - a session is a disposable cache: durable decisions live in code, commits and `AGENTS.md`
 - the chat is read back from the agent's own transcript: opening a project shows its current session's conversation
+- a sent message shows what went with it, also when read back: the screenshot when it has pins or strokes, and thumbnails of the images added, open or with changed dims; a click shows one large; an image deleted from the project no longer shows
 - the history button lists the project's past sessions, newest first, titled by their first message; opening one continues it from the next turn
 - vibecad's sessions are the transcripts whose first prompt starts with its intro, so the person's own sessions in the folder stay out
 - claude's transcripts are under `~/.claude/projects/`; codex's are under `$CODEX_HOME` (default `~/.codex`) `/sessions/`, matched to the project by the cwd they record
@@ -466,3 +467,4 @@
 - 2026-12-08: a boolean merges faces on one surface, and a mesh body lists and picks its faces split at folds, not by name
 - 2026-12-08: the viewer draws a part's lines where its listed faces meet, so a plane running smoothly into a fillet shows its edge
 - 2026-12-08: add the section view: one clipping plane with a hatched cap, whose cut edges measure
+- 2026-12-21: chat messages show the images, pins and strokes sent with them
