@@ -1266,6 +1266,17 @@ test("the CLI prints the number of each labeled face", () => {
   assert.ok(out.labels.every((l: { n: number; face: string; part: string; views: string[] }) => l.n > 0 && l.face && l.part && l.views.length > 0));
 });
 
+test("the CLI builds a file outside the project into .vibecad/out", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vibecad-outside-"));
+  try {
+    writeFileSync(join(dir, "a.cad.ts"), 'import { box, part } from "vibecad";\nexport default part("A", () => box(1, 1, 1))();\n');
+    const out = JSON.parse(execFileSync(process.execPath, ["src/cli.ts", "build", join(dir, "a.cad.ts")], { stdio: ["ignore", "pipe", "ignore"] }).toString());
+    assert.equal(out.artifacts, ".vibecad/out/model.json");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("mates place parts, nest through assemblies, and run checks", async () => {
   const block = part("Block", () => ({
     solid: box(10, 10, 10).named("b"),

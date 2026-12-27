@@ -462,8 +462,8 @@ async function main() {
 
   switch (cmd) {
     case "build": {
-      // A posed build is not the instance as its source states it, so it is not kept.
-      const dir = Object.keys(pose).length ? OUT_DIR : keptDir(file) ?? buildDir(file);
+      // A posed build is not the instance as its source states it, and a file outside the project has no place in it, so neither is kept.
+      const dir = Object.keys(pose).length ? OUT_DIR : keptDir(file) ?? OUT_DIR;
       writeOutputs(out, dir, inputsOf(file, root, !!o.steps));
       print({ ok: true, ...summary(out.model), artifacts: `${dir}/model.json` });
       return;
