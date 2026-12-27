@@ -54,8 +54,10 @@ Commands that build also take --pose joint=value,other/joint=value.
 
   build [entry] [--steps]        Build; writes .vibecad/builds/<file>/model.json and meshes.json
   test [entry]                   Build and fail if a design check fails, including joint sweeps
-  query [entry] [--part p] [--face id] [--clearance a,b]
-                                 Inspect parts and faces or measure between parts
+  query [entry] [--part p] [--face id] [--measure a,b]
+                                 Inspect parts and faces, or measure the least distance
+                                 between two parts, bodies or faces, and where it is:
+                                 a target is part, part/body, then :face for a face
   render [entry] [--part p] [--out file.png] [--labels]
                                  Write a multi-view PNG. --labels numbers each face
                                  in all six views and iso, and prints what each number is
@@ -406,7 +408,7 @@ async function main() {
       steps: { type: "boolean" },
       part: { type: "string" },
       face: { type: "string" },
-      clearance: { type: "string" },
+      measure: { type: "string" },
       out: { type: "string" },
       message: { type: "string" },
       pose: { type: "string" },
@@ -475,9 +477,11 @@ async function main() {
       return;
     }
     case "query": {
-      if (o.clearance) {
-        const [a, b] = o.clearance.split(",");
-        print({ ok: true, a, b, clearance: k.distanceBetween(await pick(out, a), await pick(out, b)) });
+      if (o.measure) {
+        const [a, b] = o.measure.split(",");
+        if (!a || !b) throw new CadError("BAD_MEASURE", `Cannot read "${o.measure}" in --measure`, undefined, "Use --measure part,part/body:face");
+        const { target, measure } = await import("./measure.ts");
+        print({ ok: true, a, b, ...measure(k, target(k, out, a), target(k, out, b)) });
         return;
       }
       const parts = o.part ? out.model.parts.filter((p) => p.path === o.part) : out.model.parts;

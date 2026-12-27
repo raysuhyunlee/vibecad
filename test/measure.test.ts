@@ -1,41 +1,47 @@
-import { test } from "node:test";
 import assert from "node:assert/strict";
-import * as THREE from "three";
-// @ts-expect-error the viewer is plain JavaScript
-import { measure } from "../viewer/measure.js";
-import { build } from "../src/eval.ts";
-import { box, cylinder, part } from "../src/index.ts";
+import { test } from "node:test";
+import { assembly, box, cylinder, mate, part, port } from "../src/index.ts";
+import { build, CadError, getKernel } from "../src/eval.ts";
+import { measure, target } from "../src/measure.ts";
 
-const v = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
-const circle = (c: THREE.Vector3, r: number) => ({
-  type: "edge", kind: "circle", length: 2 * Math.PI * r, points: [],
-  circle: { center: c, axis: v(0, 0, 1), x: v(1, 0, 0), y: v(0, 1, 0), radius: r, first: 0, last: 2 * Math.PI },
-});
-const line = (a: THREE.Vector3, b: THREE.Vector3) => ({ type: "edge", kind: "line", length: a.distanceTo(b), points: [a, b] });
-const rows = (items: unknown[]) => Object.fromEntries(measure(items).map((r: { label: string; value: string }) => [r.label, r.value]));
-
-test("one circle gives its diameter, one line its length", () => {
-  assert.deepEqual(rows([circle(v(0, 0, 0), 2)]), { Diameter: "4 mm" });
-  assert.deepEqual(rows([line(v(0, 0, 0), v(3, 4, 0))]), { Length: "5 mm" });
+// A bolt head rests on a carrier; its 3 mm shank sits 0.05 mm off center in a 3.3 mm hole.
+const Carrier = part("Carrier", () => ({
+  solid: box(30, 30, 4).named("plate").cut(cylinder(1.65, 10).named("hole").translate(-10, 0, -1)),
+  ports: { o: port([0, 0, 0], [0, 0, 1]) },
+}));
+const bolt = (x: number) => cylinder(2.75, 3).named("head").translate(x, 0, 4).union(cylinder(1.5, 10).named("shank").translate(x + 0.05, 0, -6));
+const Bolts = part("Bolts", () => ({ bodies: { L: bolt(-10), far: bolt(40) }, ports: { o: port([0, 0, 0], [0, 0, -1]) } }));
+const Kit = assembly("Kit", () => {
+  const carrier = Carrier(), bolts = Bolts();
+  return { parts: { carrier, bolts }, mates: [mate(carrier.port("o"), bolts.port("o"))] };
 });
 
-test("two circles give center, min and max distance", () => {
-  assert.deepEqual(rows([circle(v(0, 0, 0), 2), circle(v(10, 0, 0), 3)]), {
-    "Center distance": "10 mm", "Min distance": "5 mm", "Max distance": "15 mm",
-  });
+test("measure gives the least distance between parts, bodies or faces, and where it is", async () => {
+  const out = await build(Kit()), k = await getKernel();
+  const m = (a: string, b: string) => measure(k, target(k, out, a), target(k, out, b));
+
+  const touch = m("bolts/L", "carrier");
+  assert.equal(touch.distance, 0);
+  const faces = [touch.at!.map((s) => s.face), ...touch.also!.map(([a, b]) => [a.split(":")[1], b.split(":")[1]])];
+  assert.ok(faces.some(([a, b]) => a === "head.bottom" && b === "plate.top"), JSON.stringify(faces));
+
+  const gap = m("bolts/L:shank.side", "carrier:hole");
+  assert.ok(Math.abs(gap.distance - 0.1) < 1e-6, String(gap.distance));
+  assert.deepEqual(gap.at!.map((s) => [s.body, s.face]), [["L", "shank.side"], ["body", "hole.side"]]);
+  assert.ok(Math.abs(gap.at![0]!.point[0] - -8.45) < 0.02 && Math.abs(gap.at![1]!.point[0] - -8.35) < 0.02);
+
+  assert.ok(Math.abs(m("bolts/far", "carrier").distance - 22.25) < 1e-6);
+  for (const [spec, code] of [["nope", "NO_SUCH_PART"], ["bolts/nope", "NO_SUCH_BODY"], ["bolts/L:nope", "NO_SUCH_FACE"]]) {
+    assert.throws(() => target(k, out, spec!), (e: CadError) => e.code === code);
+  }
 });
 
-test("two lines give their shortest distance, and the distance between them when parallel", () => {
-  assert.deepEqual(rows([line(v(0, 0, 0), v(10, 0, 0)), line(v(20, 3, 0), v(30, 3, 0))]), {
-    "Min distance": "10.44 mm", Distance: "3 mm",
-  });
-  assert.deepEqual(rows([line(v(0, 0, 0), v(10, 0, 0)), line(v(5, -5, 2), v(5, 5, 2))]), { "Min distance": "2 mm", Angle: "90°" });
-});
-
-test("a build carries each edge once, with exact circles, and each face's surface", async () => {
-  const { meshes } = await build(part("P", () => box(20, 10, 5).named("b").cut(cylinder(2, 10).named("h")))());
-  const m = meshes[0]!;
-  assert.equal(m.edges!.filter((e) => e.kind === "line").length, 12);
-  assert.deepEqual(m.edges!.filter((e) => e.kind === "circle").map((e) => e.radius), [2, 2]);
-  assert.equal(m.faceGeom!.filter((f) => f.kind === "cylinder" && f.radius === 2).length, 1);
+test("measure says when one solid is inside another", async () => {
+  const Outer = part("Outer", () => ({ solid: box(10, 10, 10), ports: { o: port([0, 0, 0], [0, 0, 1]) } }));
+  const Inner = part("Inner", () => ({ solid: box(2, 2, 2).translate(0, 0, 4), ports: { o: port([0, 0, 0], [0, 0, -1]) } }));
+  const out = await build(assembly("Nest", () => {
+    const a = Outer(), b = Inner();
+    return { parts: { a, b }, mates: [mate(a.port("o"), b.port("o"))] };
+  })()), k = await getKernel();
+  assert.deepEqual(measure(k, target(k, out, "a"), target(k, out, "b")), { distance: 0, inside: true });
 });

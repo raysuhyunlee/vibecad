@@ -187,6 +187,9 @@
 ## cli
 
 - `build test query render export profile diff dev show`, see `vibecad --help`
+- `query --measure a,b` gives the kernel's least distance between two targets, 0 where they touch or overlap; a target is a part path, `part/body`, either then `:face`, a face's id or name, or a feature's name for all its faces
+- it names where: `at` holds each side's part, body, face and point, the points from the two faces meshed within 0.01 mm; `also` lists the other face pairs as close, so a contact names every pair that touches; `inside: true`, with no `at`, is one solid inside the other
+- a mesh body gives the distance alone, Manifold's, and its faces cannot be targets
 - `--pose joint=value,...` sets joint values for any command that builds, except `diff` and `dev`
 - `build` writes the file's kept build; a posed build is not the source's instance, and a file outside the project and its libraries is kept nowhere, so both go to `.vibecad/out`
 - a command that builds, except `profile`, stops after 60 seconds with `BUILD_TIMEOUT`, or `VIBECAD_BUILD_TIMEOUT` seconds; a watcher process keeps the time, since the kernel blocks the build's own
