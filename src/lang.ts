@@ -575,6 +575,9 @@ export type OpName =
   | "fillet" | "chamfer" | "shell" | "offset" | "emboss" | "split"
   | "translate" | "rotate" | "mirror" | "scale";
 
+// Ops whose result is their first input changed, so it keeps that input's color.
+const KEEPS_COLOR = new Set<OpName>(["union", "cut", "intersect", "fillet", "chamfer", "shell", "offset", "emboss", "split", "translate", "rotate", "mirror", "scale"]);
+
 /** An immutable graph node. Every method returns a new Solid. */
 export class Solid {
   readonly id: number;
@@ -584,6 +587,8 @@ export class Solid {
   readonly src: Src;
   readonly name: string;
   readonly named_: boolean;
+  /** The body's color, "#rrggbb", kept through transforms and taken from a boolean's first input. Not part of the geometry. */
+  readonly color_?: string;
 
   constructor(
     op: OpName,
@@ -605,11 +610,25 @@ export class Solid {
       opCounts.set(op, n);
       this.name = `${op}${n}`;
     }
+    const kept = KEEPS_COLOR.has(op) || (op === "extrude" && args.cut === true);
+    if (kept && inputs[0]?.color_) this.color_ = inputs[0].color_;
   }
 
   /** Names this feature. Faces become selectable as "<name>.<face>". */
   named(name: string): Solid {
-    return new Solid(this.op, this.args, this.inputs, this.src, name);
+    const s = new Solid(this.op, this.args, this.inputs, this.src, name);
+    return this.color_ ? s.withColor(this.color_) : s;
+  }
+  /** Colors the body this solid makes, as "#rgb" or "#rrggbb". */
+  color(hex: string): Solid {
+    const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(hex));
+    if (!m) throw new Error(`color: expected "#rgb" or "#rrggbb", got ${JSON.stringify(hex)}`);
+    const h = m[1]!.length === 3 ? [...m[1]!].map((c) => c + c).join("") : m[1]!;
+    return this.withColor(`#${h.toLowerCase()}`);
+  }
+  private withColor(color: string): Solid {
+    // The same feature under a new id, so the tree and feature keys do not change.
+    return Object.assign(Object.create(Solid.prototype) as Solid, this, { id: nextId++, color_: color });
   }
   cut(...tools: Array<Solid | Solid[]>): Solid {
     return new Solid("cut", {}, [this, ...tools.flat()]);

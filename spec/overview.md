@@ -144,6 +144,7 @@
 - `solid.scale(sx, sy, sz, origin)` scales about origin, one factor scaling evenly; factors are positive, so flip with `mirror`; an uneven scale turns analytic faces into splines, but faces keep their names
 - structure: `part assembly port mate revolute slider named place`; `part` and `assembly` define factories, and each call makes one instance
 - a part's build returns a solid, `{ solid }`, or `{ bodies: { name: solid } }`, and may add `surfaces: { name: surface }` to show them as sheets; a part of surfaces alone has no bodies and an empty shape; one solid is the body `body`; giving both, or neither bodies nor surfaces, is an error, and a body that is not exactly one solid, and not split by its STEP instances, is `NOT_ONE_SOLID`
+- `solid.color("#rrggbb")`, or `"#rgb"`, colors the body it makes; it is not a feature and leaves the geometry and feature keys alone; a transform, boolean, fillet, chamfer, shell, offset, emboss, split or cutting extrude keeps its first input's color, so a body takes the color of the solid it was built up from; `model.json` lists it as the body's `color`; the app and `render` shade the body in it, uncolored bodies grey, and a STEP export carries it; STEP colors are not read on import
 - a part's faces keep their feature names across bodies, so face ids do not name the body; `model.json` lists each part's `bodies` as `{ name, steps }`, the ids of the steps first reached from that body in build order, the body last
 - links: mates and joints join parts into one tree, growing from the ground, or else the first part; a closed loop is `OVER_CONSTRAINED`
 - ground: an assembly's `ground: mate(world, port)` fixes that part facing the world frame (origin, +z up, x along +X), with `gap` and `angle` as in a mate; only the entry's ground counts, and `world` anywhere else is `BAD_MATE`
@@ -468,3 +469,4 @@
 - 2026-12-08: the viewer draws a part's lines where its listed faces meet, so a plane running smoothly into a fillet shows its edge
 - 2026-12-08: add the section view: one clipping plane with a hatched cap, whose cut edges measure
 - 2026-12-21: chat messages show the images, pins and strokes sent with them
+- 2026-12-27: `solid.color()` colors a body in the app, `render` and STEP export

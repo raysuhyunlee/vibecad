@@ -112,6 +112,8 @@ export interface BodyInfo {
   /** Its faces and edges, by index in the part's `faces` and mesh `edges`, so the viewer can hide it. */
   faces: number[];
   edges: number[];
+  /** Its color, "#rrggbb", when the source gives one. */
+  color?: string;
 }
 export interface Bbox {
   min: Vec3;
@@ -4143,7 +4145,7 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean, meshed?: (n
     return pieces.map((name, i) => {
       const fs = new Set(ev.faces(shapes[i]!).map((f) => ev.hash(f))), es = new Set(k.getSubShapes(shapes[i]!, "edge").map((e) => ev.hash(e)));
       const within = (hashes: number[], of: Set<number>) => hashes.flatMap((h, j) => (of.has(h) ? [j] : []));
-      return { name, steps, faces: within(faceHashes, fs), edges: within(edgeHashes, es) };
+      return { name, steps, faces: within(faceHashes, fs), edges: within(edgeHashes, es), ...(solid.color_ && { color: solid.color_ }) };
     });
   });
   // The part's own surfaces, then those its features use, each once.

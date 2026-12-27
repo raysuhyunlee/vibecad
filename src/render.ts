@@ -133,7 +133,7 @@ function rasterize(
 }
 
 /** Paints a supersampled panel into the image: shaded faces, and edges where the face or depth changes. */
-function paint(img: Img, r: Raster, w: number, h: number, px: number, py: number, gap: number) {
+function paint(img: Img, r: Raster, w: number, h: number, px: number, py: number, gap: number, tint: Map<number, Rgb>) {
   const edge = new Uint8Array(w * h);
   const differs = (i: number, j: number) =>
     r.ids[i] !== r.ids[j] || (r.ids[i]! >= 0 && Math.abs(r.depth[i]! - r.depth[j]!) > gap);
@@ -149,8 +149,10 @@ function paint(img: Img, r: Raster, w: number, h: number, px: number, py: number
     for (let x = 0; x < w; x++) {
       const i = y * w + x;
       if (r.ids[i]! < 0 && !edge[i]) continue;
-      const g = Math.round(120 + 115 * r.light[i]!);
-      img.px.set(edge[i] ? EDGE : [g, g, g], 3 * ((py + y) * img.w + px + x));
+      const g = 120 + 115 * r.light[i]!, c = tint.get(r.ids[i]!);
+      // A colored body shades its color as plain grey shades white.
+      const shade: Rgb = c ? c.map((v) => Math.round((v * g) / 255)) as Rgb : [Math.round(g), Math.round(g), Math.round(g)];
+      img.px.set(edge[i] ? EDGE : shade, 3 * ((py + y) * img.w + px + x));
     }
   }
 }
@@ -265,7 +267,7 @@ function text(img: Img, s: string, x: number, y: number, size: number, c: Rgb, m
 }
 
 /** Draws the views of the meshes on one sheet, and reports which face owns each panel pixel. */
-function draw(k: OcctKernel, shape: ShapeHandle, meshes: MeshData[], faceBase: Map<string, number>, opts: Options) {
+function draw(k: OcctKernel, shape: ShapeHandle, meshes: MeshData[], faceBase: Map<string, number>, tint: Map<number, Rgb>, opts: Options) {
   const o = views.resolved(opts);
   const bases = opts.views.map(views.basisFor);
   const projs = bases.map((b) => project(meshes, b));
@@ -284,7 +286,7 @@ function draw(k: OcctKernel, shape: ShapeHandle, meshes: MeshData[], faceBase: M
   const big: Img = { w: layout.totalW * SS, h: layout.totalH * SS, px: new Uint8Array(3 * layout.totalW * layout.totalH * SS * SS).fill(255) };
   const ids = layout.panels.map(({ px, py, t }, view) => {
     const r = rasterize(meshes, projs[view]!, faceBase, bases[view]!, t, SS);
-    paint(big, r, t.panelW * SS, t.panelH * SS, px * SS, py * SS, DEPTH_GAP * size);
+    paint(big, r, t.panelW * SS, t.panelH * SS, px * SS, py * SS, DEPTH_GAP * size, tint);
     // The face at each panel pixel's centre, for placing tags.
     const one = new Int32Array(t.panelW * t.panelH);
     for (let y = 0; y < t.panelH; y++) {
@@ -314,9 +316,11 @@ function draw(k: OcctKernel, shape: ShapeHandle, meshes: MeshData[], faceBase: M
 function faceBases(out: BuildOutput, part?: string) {
   const parts = out.model.parts.filter((p) => !part || p.path === part);
   const faceBase = new Map<string, number>();
+  const tint = new Map<number, Rgb>(); // a colored body's faces
   let total = 0;
   for (const p of parts) {
     faceBase.set(p.path, total);
+    for (const b of p.bodies) if (b.color) for (const f of b.faces) tint.set(total + f, hex(b.color));
     total += p.faces.length;
   }
   // Shown surfaces draw as sheets, each its own face after the parts' faces, so they take no tag.
@@ -330,7 +334,7 @@ function faceBases(out: BuildOutput, part?: string) {
     const { positions, indices } = sampleSurface({ ...f, net: f.net!, degree: f.degree! });
     return { path, positions, normals: gridNormals(positions, Math.sqrt(positions.length / 3)), indices: Uint32Array.from(indices), faceGroups: [0, indices.length / 3, 0] };
   });
-  return { parts, faceBase, meshes: [...out.meshes.filter((m) => !part || m.path === part), ...sheets] };
+  return { parts, faceBase, tint, meshes: [...out.meshes.filter((m) => !part || m.path === part), ...sheets] };
 }
 /** Normals of a square grid of points, rows along u, by central differences. */
 function gridNormals(p: Float32Array, res: number) {
@@ -349,8 +353,8 @@ function gridNormals(p: Float32Array, res: number) {
 
 /** Draws front, top, right and iso views of the build, or of one part. */
 export function render(k: OcctKernel, shape: ShapeHandle, out: BuildOutput, part?: string): Uint8Array {
-  const { meshes, faceBase } = faceBases(out, part);
-  const { img } = draw(k, shape, meshes, faceBase, PLAIN);
+  const { meshes, faceBase, tint } = faceBases(out, part);
+  const { img } = draw(k, shape, meshes, faceBase, tint, PLAIN);
   return encodePng(img.w, img.h, img.px);
 }
 
@@ -382,9 +386,9 @@ function freeSpot(size: { w: number; h: number }, cx: number, cy: number, panel:
  * have room, so the same number links the views together.
  */
 export async function renderLabeled(k: OcctKernel, shape: ShapeHandle, out: BuildOutput, part?: string): Promise<LabeledRender> {
-  const { parts, meshes, faceBase } = faceBases(out, part);
+  const { parts, meshes, faceBase, tint } = faceBases(out, part);
   const VIEWS = LABELED.views;
-  const { img, layout, ids } = draw(k, shape, meshes, faceBase, LABELED);
+  const { img, layout, ids } = draw(k, shape, meshes, faceBase, tint, LABELED);
   const spots = layout.panels.map(({ t }, v) => openSpots(ids[v]!, t.panelW, t.panelH));
 
   const labels: FaceLabel[] = [];

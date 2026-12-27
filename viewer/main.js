@@ -38,11 +38,17 @@ const partMaterial = new THREE.MeshStandardMaterial({
   color: 0xb4b8bf, metalness: 0.05, roughness: 0.65,
   polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
 });
-// A selected part takes the accent; a part row under the pointer, a lighter one.
 const selectedMaterial = partMaterial.clone();
 selectedMaterial.color.lerp(accent, 0.55);
-const hoverPartMaterial = partMaterial.clone();
-hoverPartMaterial.color.lerp(accent, 0.3);
+// A part's mesh carries each body's color per point, so its materials are white over that color.
+// A selected part takes the accent; a part row under the pointer, a lighter one.
+const bodyMaterial = partMaterial.clone();
+bodyMaterial.vertexColors = true;
+bodyMaterial.color.set(0xffffff);
+const selectedBodyMaterial = bodyMaterial.clone();
+selectedBodyMaterial.color.lerp(accent, 0.55);
+const hoverBodyMaterial = bodyMaterial.clone();
+hoverBodyMaterial.color.lerp(accent, 0.3);
 const ghostMaterial = new THREE.MeshStandardMaterial({ color: 0xb4b8bf, transparent: true, opacity: 0.12, depthWrite: false });
 const edgeMaterial = new THREE.LineBasicMaterial({ color: 0x24262b });
 const hoverMaterial = new THREE.MeshBasicMaterial({ color: accent, transparent: true, opacity: 0.35, depthWrite: false, side: THREE.DoubleSide });
@@ -139,6 +145,19 @@ function geometryOf(m) {
   g.setIndex(new THREE.BufferAttribute(decode(m.indices, Uint32Array), 1));
   return g;
 }
+/** Colors each point by its body's color, else the plain part grey. Faces keep their own points, so a point has one body. */
+function paintBodies(geometry, groups, info) {
+  const plain = partMaterial.color, colorOf = new Map();
+  for (const b of info?.bodies ?? []) if (b.color) for (const f of b.faces) colorOf.set(f, new THREE.Color(b.color));
+  const n = geometry.getAttribute("position").count, colors = new Float32Array(3 * n), ix = geometry.index.array;
+  for (let v = 0; v < n; v++) plain.toArray(colors, 3 * v);
+  for (let g = 0; g < groups.length; g += 3) {
+    const c = colorOf.get(groups[g + 2]);
+    if (!c) continue;
+    for (let t = groups[g] * 3, end = t + groups[g + 1] * 3; t < end; t++) c.toArray(colors, 3 * ix[t]);
+  }
+  geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+}
 /**
  * Lines where two of a part's faces meet, smooth or not, and along open edges: faces keep their own copies of shared
  * points, so points are joined by place.
@@ -229,7 +248,8 @@ async function drawModel() {
     const info = model.parts.find((p) => p.path === m.path);
     keyOwners(info);
     const geometry = geometryOf(m);
-    const mesh = new THREE.Mesh(geometry, partMaterial);
+    paintBodies(geometry, m.faceGroups, info);
+    const mesh = new THREE.Mesh(geometry, bodyMaterial);
     mesh.userData.path = m.path;
     const edges = new THREE.LineSegments(faceLines(geometry, m.faceGroups), edgeMaterial);
     const part = {
@@ -2391,9 +2411,9 @@ function paintParts() {
     p.edges.visible = !previewing && !off;
     p.mesh.visible = !off && (previewStep === null || path !== selectedPart) && contextObject?.userData.path !== path;
     p.mesh.material = previewing ? ghostMaterial
-      : path === selectedPart ? selectedMaterial
-      : hoveredPart !== null && (path === hoveredPart || path.startsWith(`${hoveredPart}/`)) ? hoverPartMaterial
-      : partMaterial;
+      : path === selectedPart ? selectedBodyMaterial
+      : hoveredPart !== null && (path === hoveredPart || path.startsWith(`${hoveredPart}/`)) ? hoverBodyMaterial
+      : bodyMaterial;
   }
   for (const s of sheets) s.group.visible = !partHidden(s.path);
 }

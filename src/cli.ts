@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { build, CadError, FEATURES_VERSION, getKernel, MESH, type BuildOutput, type KeptFeature, type MeshData, type Model, type PartBuild, type PartStore } from "./eval.ts";
 import { ABSENT, buildDir, digest, ensureDir, isFresh, resolveShelf, sharedBuildDir, shadows, toolDigest, type BuildInputs } from "./fs.ts";
-import type { ShapeHandle } from "occt-wasm";
+import type { LabelTag, ShapeHandle } from "occt-wasm";
 import { isInstance, originOf, STEP_FILE, stepEntry, type Instance, type Solid } from "./lang.ts";
 
 // The project's modules as they load: each file's content digest, and what each imports.
@@ -357,20 +357,39 @@ function stl({ positions: p, indices: ix }: { positions: ArrayLike<number>; indi
   return buf;
 }
 
-/** STEP with names: one part named by its path, or an assembly named `top` with a component per part path. */
+/** STEP with names: one part named by its path, or an assembly named `top` with a component per part path. Bodies keep their colors. */
 function namedStep(k: Awaited<ReturnType<typeof getKernel>>, out: BuildOutput, top: string, part?: string) {
   const entries: [string, ShapeHandle][] = part ? [[part, out.shapes.get(part)!]] : [...out.shapes];
   const doc = k.createXCAFDocument();
+  // A part's shape is its bodies' solids in order. STEP keeps no color set on an assembly's label, and a placed
+  // part's compound becomes one, so its components take the colors; a part's label colors a lone solid, else its solids.
+  const paint = (label: LabelTag, path: string) => {
+    const bodies = out.model.parts.find((p) => p.path === path)?.bodies ?? [];
+    if (!bodies.some((b) => b.color)) return;
+    const info = doc.getLabelInfo(label);
+    if (info.isAssembly) {
+      const kids = doc.getChildren(label);
+      if (kids.length === bodies.length) kids.forEach((c, i) => bodies[i]!.color && doc.setColor(doc.getReferredLabel(c) ?? c, rgb(bodies[i]!.color!)));
+      return;
+    }
+    const shape = info.shapeHandle;
+    if (!shape) return;
+    if (bodies.length === 1 && k.getShapeType(shape) === "solid") return doc.setColor(label, rgb(bodies[0]!.color!));
+    const solids = k.getSubShapes(shape, "solid");
+    if (solids.length === bodies.length) bodies.forEach((b, i) => b.color && doc.addSubShape(label, solids[i]!, { color: rgb(b.color) }));
+  };
   try {
     const [first] = entries;
     if (entries.length === 1 && first) {
-      doc.addShape(first[1], { name: first[0] || top });
+      paint(doc.addShape(first[1], { name: first[0] || top }), first[0]);
     } else {
       const asm = doc.addShape(k.makeCompound(entries.map(([, s]) => s)), { assembly: true, name: top });
       doc.getChildren(asm).forEach((c, i) => {
         const name = entries[i]?.[0] ?? "";
+        const ref = doc.getReferredLabel(c) ?? c;
         doc.setName(c, name);
-        doc.setName(doc.getReferredLabel(c) ?? c, name);
+        doc.setName(ref, name);
+        paint(ref, name);
       });
     }
     return doc.exportSTEP();
@@ -378,6 +397,7 @@ function namedStep(k: Awaited<ReturnType<typeof getKernel>>, out: BuildOutput, t
     doc.close();
   }
 }
+const rgb = (hex: string): [number, number, number] => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255) as [number, number, number];
 
 async function main() {
   const { values: o, positionals } = parseArgs({

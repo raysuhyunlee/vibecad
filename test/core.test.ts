@@ -1631,6 +1631,19 @@ test("a part's bodies each list their own features, and a body must be one solid
   await assert.rejects(build(split()), (e: CadError) => e.code === "NOT_ONE_SOLID");
 });
 
+test("a body keeps its color through transforms and booleans, and naming", async () => {
+  const two = part("Two", () => ({
+    bodies: {
+      base: box(10, 10, 2).color("#E03").named("base").cut(cylinder(1, 5).color("#00ff00")).translate(0, 0, 1),
+      post: box(2, 2, 5).named("post").translate(20, 0, 0),
+    },
+  }));
+  const p = (await build(two())).model.parts[0]!;
+  assert.deepEqual(p.bodies.map((b) => b.color), ["#ee0033", undefined]);
+  assert.deepEqual(p.steps.map((s) => s.name).filter((n) => n === "base"), ["base"]);
+  assert.throws(() => box(1, 1, 1).color("red"), /color/);
+});
+
 test("a surface trims with solids, joins an eave off its new edge, and thickens as one", async () => {
   const R = 50, Z = 15, r = Math.sqrt(R * R - Z * Z);
   const on = (a: number, rr = r, z = Z): Vec3 => [rr * Math.cos(a), rr * Math.sin(a), z];
