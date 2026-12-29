@@ -1655,6 +1655,25 @@ test("a body keeps its color through transforms and booleans, and naming", async
   assert.throws(() => box(1, 1, 1).color("red"), /color/);
 });
 
+test("a surface keeps its color through surface ops, subd edits, and naming", async () => {
+  const flat = surface([[[0, 0, 0], [10, 0, 0]], [[0, 10, 0], [10, 10, 0]]]);
+  const plain = surface([[[20, 0, 0], [30, 0, 0]], [[20, 10, 0], [30, 10, 0]]]);
+  const partWithSheets = part("Sheets", () => ({
+    surfaces: {
+      colored: flat.color("#0A4").named("colored").offset(1),
+      plain,
+    },
+  }));
+  const p = (await build(partWithSheets())).model.parts[0]!;
+  const byName = Object.fromEntries((p.surfaces ?? []).map((s) => [s.name, s]));
+  assert.equal(byName.colored?.color, "#00aa44");
+  assert.equal(byName.plain?.color, undefined);
+  const cage = subd({ points: [[0, 0, 0], [10, 0, 0], [10, 10, 0], [0, 10, 0]], faces: { top: [[0, 1, 2, 3]] } }).color("#f08").named("cage").extrude("top", 2);
+  assert.equal(cage.color_, "#ff0088");
+  assert.equal(cage.name, undefined);
+  assert.throws(() => flat.color("blue"), /color/);
+});
+
 test("a surface trims with solids, joins an eave off its new edge, and thickens as one", async () => {
   const R = 50, Z = 15, r = Math.sqrt(R * R - Z * Z);
   const on = (a: number, rr = r, z = Z): Vec3 => [rr * Math.cos(a), rr * Math.sin(a), z];

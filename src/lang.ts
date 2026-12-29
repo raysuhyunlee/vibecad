@@ -575,6 +575,14 @@ export type OpName =
   | "fillet" | "chamfer" | "shell" | "offset" | "emboss" | "split"
   | "translate" | "rotate" | "mirror" | "scale";
 
+/** Parses "#rgb" or "#rrggbb" into lowercase "#rrggbb". */
+function parseColor(hex: string): string {
+  const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(hex));
+  if (!m) throw new Error(`color: expected "#rgb" or "#rrggbb", got ${JSON.stringify(hex)}`);
+  const h = m[1]!.length === 3 ? [...m[1]!].map((c) => c + c).join("") : m[1]!;
+  return `#${h.toLowerCase()}`;
+}
+
 // Ops whose result is their first input changed, so it keeps that input's color.
 const KEEPS_COLOR = new Set<OpName>(["union", "cut", "intersect", "fillet", "chamfer", "shell", "offset", "emboss", "split", "translate", "rotate", "mirror", "scale"]);
 
@@ -621,10 +629,7 @@ export class Solid {
   }
   /** Colors the body this solid makes, as "#rgb" or "#rrggbb". */
   color(hex: string): Solid {
-    const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(hex));
-    if (!m) throw new Error(`color: expected "#rgb" or "#rrggbb", got ${JSON.stringify(hex)}`);
-    const h = m[1]!.length === 3 ? [...m[1]!].map((c) => c + c).join("") : m[1]!;
-    return this.withColor(`#${h.toLowerCase()}`);
+    return this.withColor(parseColor(hex));
   }
   private withColor(color: string): Solid {
     // The same feature under a new id, so the tree and feature keys do not change.
@@ -879,11 +884,20 @@ export abstract class Surface {
   readonly src: Src;
   /** Its own name, else the part's key for it, else surface<n>. */
   readonly name?: string;
+  /** The sheet's color, "#rrggbb", kept through surface ops and taken from the base surface. Not part of the geometry. */
+  readonly color_?: string;
   constructor(src: Src, name?: string) {
     this.src = src;
     if (name !== undefined) this.name = name;
   }
   abstract named(name: string): Surface;
+  /** Colors the sheet this surface makes, as "#rgb" or "#rrggbb". */
+  color(hex: string): this {
+    return this.withColor(parseColor(hex));
+  }
+  protected withColor(color: string): this {
+    return Object.assign(Object.create(Object.getPrototypeOf(this)) as this, this, { color_: color });
+  }
   /** The solids it takes edges from. */
   get inputs(): Solid[] {
     return [];
@@ -964,9 +978,11 @@ export class SurfaceOp extends Surface {
     if (filletBy) this.filletBy = filletBy;
     if (mirrorIn) this.mirrorIn = mirrorIn;
     if (offsetBy !== undefined) this.offsetBy = offsetBy;
+    if (base.color_) Object.assign(this, { color_: base.color_ });
   }
   named(name: string): SurfaceOp {
-    return new SurfaceOp(this.op, this.base, this.with, this.src, name, this.trimBy, this.filletBy, this.mirrorIn, this.offsetBy);
+    const s = new SurfaceOp(this.op, this.base, this.with, this.src, name, this.trimBy, this.filletBy, this.mirrorIn, this.offsetBy);
+    return this.color_ ? s.withColor(this.color_) : s;
   }
   override get inputs(): Solid[] {
     return [...new Set([this.base, ...this.with].flatMap((x) => (x instanceof Solid ? [x] : x.inputs)))];
@@ -993,7 +1009,8 @@ export class NetSurface extends Surface {
     if (weights) this.weights = weights;
   }
   named(name: string): NetSurface {
-    return new NetSurface(this.net, this.degree, this.weights, this.src, name);
+    const s = new NetSurface(this.net, this.degree, this.weights, this.src, name);
+    return this.color_ ? s.withColor(this.color_) : s;
   }
   /** Only the geometry, so a feature's key does not change when the call moves. */
   toJSON() {
@@ -1045,7 +1062,8 @@ export class MultiSection extends Surface {
     this.guides = guides;
   }
   named(name: string): MultiSection {
-    return new MultiSection(this.sections, this.guides, this.src, name);
+    const s = new MultiSection(this.sections, this.guides, this.src, name);
+    return this.color_ ? s.withColor(this.color_) : s;
   }
   override get inputs(): Solid[] {
     return [...new Set([...this.sections, ...this.guides].flatMap((c) => (c instanceof Spine ? [] : c.solid instanceof Solid ? [c.solid] : c.solid.inputs)))];
@@ -1080,7 +1098,8 @@ export class RailRevolveSurface extends Surface {
     if (on) this.on = on;
   }
   named(name: string): RailRevolveSurface {
-    return new RailRevolveSurface(this.section, this.rail, this.on, this.src, name);
+    const s = new RailRevolveSurface(this.section, this.rail, this.on, this.src, name);
+    return this.color_ ? s.withColor(this.color_) : s;
   }
   override get inputs(): Solid[] {
     return refInputs(this.on);
@@ -1127,9 +1146,11 @@ export class Subd extends Surface {
     this.args = args;
     if (base) this.base = base;
     this.levels = levels;
+    if (base?.color_) Object.assign(this, { color_: base.color_ });
   }
   named(name: string): Subd {
-    return new Subd(this.op, this.args, this.base, this.levels, this.src, name);
+    const s = new Subd(this.op, this.args, this.base, this.levels, this.src, name);
+    return this.color_ ? s.withColor(this.color_) : s;
   }
   private step(op: CageOp, args: Record<string, unknown>) {
     const sheetOps = ["offset", "extend"];

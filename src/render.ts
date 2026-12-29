@@ -330,6 +330,7 @@ function faceBases(out: BuildOutput, part?: string) {
   }).map(({ f, mesh }, i): MeshData => {
     const path = `~sheet${i}`;
     faceBase.set(path, total + i);
+    if (f.color) tint.set(total + i, hex(f.color));
     if (mesh) return { path, positions: mesh.positions, normals: mesh.normals, indices: mesh.indices, faceGroups: [0, mesh.indices.length / 3, 0] };
     const { positions, indices } = sampleSurface({ ...f, net: f.net!, degree: f.degree! });
     return { path, positions, normals: gridNormals(positions, Math.sqrt(positions.length / 3)), indices: Uint32Array.from(indices), faceGroups: [0, indices.length / 3, 0] };

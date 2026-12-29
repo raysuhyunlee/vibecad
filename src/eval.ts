@@ -73,6 +73,8 @@ export interface SurfaceInfo {
   tools?: number[];
   /** For a subd, its control cage after this step: points as x, y, z runs, and edges as point index pairs. */
   cage?: { points: number[]; edges: number[] };
+  /** Its color, "#rrggbb", when the source gives one. */
+  color?: string;
   /** Per point, whether the app can move it: its numbers are written as numbers in the call. */
   editable?: boolean[][];
 }
@@ -4178,7 +4180,7 @@ function evalPart(ev: Evaluator, inst: Instance, withSteps: boolean, meshed?: (n
     const info = {
       name: f.name ?? key ?? `surface${++unnamed}`,
       op: f instanceof SurfaceOp || f instanceof Subd ? f.op : f instanceof RailRevolveSurface ? "railRevolveSurface" as const : f instanceof MultiSection ? "multiSection" as const : "surface" as const,
-      src: f.src, shown: key !== undefined, ...sketchInfo(f),
+      src: f.src, shown: key !== undefined, ...(f.color_ && { color: f.color_ }), ...sketchInfo(f),
       ...(f instanceof SurfaceOp && {
         from: [f.base, ...f.with].filter((g) => g instanceof Surface).map((g) => surfaceList.indexOf(g as Surface)),
         ...(f.op === "cut" && { tools: f.with.filter((g) => g instanceof Solid).map((g) => (g as Solid).id) }),

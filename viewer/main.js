@@ -64,6 +64,16 @@ const sheetMaterial = new THREE.MeshStandardMaterial({
   polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
 });
 const sheetPreviewMaterial = new THREE.MeshBasicMaterial({ color: accent, transparent: true, opacity: 0.3, depthWrite: false, side: THREE.DoubleSide });
+const sheetMaterials = new Map();
+function sheetMaterialFor(surface) {
+  if (!surface?.color) return sheetMaterial;
+  if (!sheetMaterials.has(surface.color)) {
+    const m = sheetMaterial.clone();
+    m.color.set(surface.color);
+    sheetMaterials.set(surface.color, m);
+  }
+  return sheetMaterials.get(surface.color);
+}
 const sketchMaterial = new LineMaterial({ color: accent, linewidth: EDGE_HIGHLIGHT_PX, depthTest: false, transparent: true });
 const netLineMaterial = new THREE.LineBasicMaterial({ color: accent, transparent: true, opacity: 0.7, depthTest: false });
 // Control points draw as round dots: a disc texture cut out of the square sprite.
@@ -268,7 +278,7 @@ async function drawModel() {
   for (const [path, part] of parts) {
     for (const [i, surface] of (part.info.surfaces ?? []).entries()) {
       if (!surface.shown) continue;
-      const group = surface.net ? sheetObject(surface, surface.net) : meshedSheet(part.sheets.find((s) => s.surface === i));
+      const group = surface.net ? sheetObject(surface, surface.net, sheetMaterialFor(surface)) : meshedSheet(part.sheets.find((s) => s.surface === i), sheetMaterialFor(surface));
       bindPose(group, part.matrix);
       world.add(group);
       sheets.push({ path, surface, group, mesh: group.children[0] });
@@ -626,7 +636,7 @@ function sheetObject(surface, points, material = sheetMaterial) {
   g.computeVertexNormals();
   const group = new THREE.Group();
   group.add(new THREE.Mesh(g, material));
-  if (material === sheetMaterial) {
+  if (material !== sheetPreviewMaterial) {
     const rim = [];
     const at = (a, b) => rim.push(...positions.subarray((a * res + b) * 3, (a * res + b) * 3 + 3));
     for (let k = 0; k < res - 1; k++) {
@@ -640,9 +650,9 @@ function sheetObject(surface, points, material = sheetMaterial) {
   return group;
 }
 /** A sheet the kernel meshed, over a surface with no control net, with its faces' edges. */
-function meshedSheet(s) {
+function meshedSheet(s, material = sheetMaterial) {
   const group = new THREE.Group();
-  group.add(new THREE.Mesh(geometryOf(s), sheetMaterial));
+  group.add(new THREE.Mesh(geometryOf(s), material));
   const lines = s.edges.flatMap((e) => {
     const out = [];
     for (let i = 0; i + 5 < e.length; i += 3) out.push(...e.slice(i, i + 6));
@@ -737,7 +747,7 @@ function drawNetSurface() {
     o.removeFromParent();
     o.geometry.dispose();
   }
-  const made = sheetObject(net.surface, net.points, sheet ? sheetMaterial : sheetPreviewMaterial);
+  const made = sheetObject(net.surface, net.points, sheet ? sheetMaterialFor(sheet.surface) : sheetPreviewMaterial);
   const children = [...made.children];
   target.add(...children);
   if (sheet) sheet.mesh = children[0];
@@ -2504,7 +2514,7 @@ function peekObject(path, part, key) {
   const surfaces = part.info.surfaces ?? [];
   const i = surfaces.findIndex((s) => !s.net && peekId(path, s) === key);
   if (i >= 0) {
-    const sheet = meshedSheet(part.sheets.find((s) => s.surface === i));
+    const sheet = meshedSheet(part.sheets.find((s) => s.surface === i), sheetMaterialFor(surfaces[i]));
     if (surfaces[i].cage) sheet.add(...cageObjects(surfaces[i].cage));
     return sheet;
   }
