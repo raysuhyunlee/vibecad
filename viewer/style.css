@@ -9,6 +9,7 @@
   --accent: #e8590c;
   --accent-text: #ffffff;
   --danger: #d92d20;
+  --warn: #a16207;
   --ok: #17803d;
   --s1: 4px;
   --s2: 8px;
@@ -28,6 +29,7 @@
     --text: #e8e9eb;
     --muted: #9599a1;
     --hover: #2c2e33;
+    --warn: #facc15;
     --ok: #4ac476;
   }
 }
@@ -629,11 +631,17 @@ button { font: inherit; color: inherit; }
   min-width: 0;
 }
 .hint-item svg { width: 22px; height: 26px; flex: none; color: var(--muted); }
-.hint-item svg .on { fill: var(--accent); stroke: var(--accent); }
+.hint-item svg .on { fill: var(--accent); stroke: none; }
 .hint-item svg .accent { stroke: var(--accent); }
 .hint-text { display: flex; flex-direction: column; line-height: 1.25; }
 .hint-text strong { font-weight: 600; color: var(--text); }
 .hint-text span { color: var(--muted); }
+.hint-note {
+  grid-column: 1 / -1;
+  padding-top: var(--s2);
+  border-top: 1px solid var(--line);
+  color: var(--warn);
+}
 .hint-diagram { width: 44px; height: 44px; flex: none; color: var(--muted); }
 .hint-diagram .accent { stroke: var(--accent); }
 .hint-facts { display: flex; flex-direction: column; gap: 4px; }

@@ -1578,37 +1578,49 @@ const MOUSE_HINTS = {
   vibecad: [
     { buttons: "L", action: "Orbit", input: "Left drag" },
     { buttons: "R", action: "Pan", input: "Right / Shift drag" },
-    { buttons: "M", action: "Zoom", input: "Middle drag" },
+    { buttons: "M", action: "Zoom", input: "Middle drag", glyph: "zoom" },
     { buttons: "C", action: "Center", input: "Middle click" },
   ],
   catia: [
     { buttons: "MR", action: "Orbit", input: "Middle + Right drag" },
-    { buttons: "M", action: "Pan", input: "Middle drag" },
-    { buttons: "W", action: "Zoom", input: "Scroll / Pinch" },
+    { buttons: "M", action: "Pan", input: "Middle drag", glyph: "pan" },
+    { buttons: "W", action: "Zoom", input: "Scroll / Pinch", glyph: "zoom" },
     { buttons: "C", action: "Center", input: "Middle click" },
   ],
 };
-function mouseIcon(buttons) {
-  const l = buttons.includes("L") ? ' class="on"' : "";
-  const r = buttons.includes("R") ? ' class="on"' : "";
-  const m = buttons.includes("M") ? ' class="on"' : "";
-  const dot = buttons === "C" ? '<circle cx="11" cy="7.5" r="2.2" class="on"/>' : "";
-  const scroll = buttons === "W" ? '<path d="M11 4.2v6.6M9.3 5.7 11 4l1.7 1.7M9.3 9.3 11 11l1.7-1.7" class="accent" stroke-width="1.3"/>' : "";
+function mouseIcon(buttons, glyph) {
+  const hasL = buttons.includes("L");
+  const hasR = buttons.includes("R");
+  const hasM = buttons.includes("M");
+  const left = hasL ? '<path d="M11 1.5v10H3.1A8 8 0 0 1 11 1.5Z" class="on"/>' : "";
+  const right = hasR ? '<path d="M11 1.5a8 8 0 0 1 7.9 10H11v-10Z" class="on"/>' : "";
+  const wheelFill = hasM ? 'fill="var(--accent)"' : 'fill="var(--panel)"';
+  const dot = buttons === "C" ? '<circle cx="11" cy="7.6" r="1.35" class="on"/>' : "";
+  const extra = glyph === "pan"
+    ? '<path d="M11 14v7M7.5 17.5h7M9.6 15.4 11 14l1.4 1.4M9.6 19.6 11 21l1.4-1.4M8.9 16.1 7.5 17.5l1.4 1.4M13.1 16.1 14.5 17.5l-1.4 1.4" class="accent" stroke-width="1.2" stroke-linecap="round"/>'
+    : glyph === "zoom"
+      ? '<path d="M11 14.2v6.6M9.3 15.9 11 14.2l1.7 1.7M9.3 19.1 11 20.8l1.7-1.7" class="accent" stroke-width="1.2" stroke-linecap="round"/>'
+      : "";
   return `<svg viewBox="0 0 22 26" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+    ${left}${right}
     <rect x="3" y="1.5" width="16" height="23" rx="8"/>
-    <path d="M11 1.5v10H3.2A8 8 0 0 1 11 1.5Z"${l}/>
-    <path d="M11 1.5a8 8 0 0 1 7.8 10H11v-10Z"${r}/>
-    <rect x="9.4" y="4.5" width="3.2" height="6" rx="1.6" fill="var(--panel)"${m}/>
-    ${dot}${scroll}
+    <line x1="11" y1="1.5" x2="11" y2="11.5"/>
+    <line x1="3.1" y1="11.5" x2="18.9" y2="11.5"/>
+    <rect x="9.1" y="4.2" width="3.8" height="6.8" rx="1.9" fill="var(--panel)" stroke="var(--panel)" stroke-width="1.8"/>
+    <rect x="9.4" y="4.5" width="3.2" height="6.2" rx="1.6" ${wheelFill} stroke="currentColor" stroke-width="1.2"/>
+    ${dot}${extra}
   </svg>`;
 }
 function renderMouseHint() {
   const el = $("settings-mouse-hint");
+  const note = viewControls.mouse === "catia"
+    ? '<div class="hint-note">Mouse recommended (may not work well on a trackpad).</div>'
+    : "";
   el.innerHTML = MOUSE_HINTS[viewControls.mouse].map((h) => `
     <div class="hint-item">
-      ${mouseIcon(h.buttons)}
+      ${mouseIcon(h.buttons, h.glyph)}
       <div class="hint-text"><strong>${h.action}</strong><span>${h.input}</span></div>
-    </div>`).join("");
+    </div>`).join("") + note;
 }
 function renderRotationHint() {
   const el = $("settings-rotation-hint");
