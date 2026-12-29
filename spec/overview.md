@@ -221,6 +221,7 @@
 - at start, when `agent` is unset or not on PATH, the app writes the first of `claude`, `codex` on PATH to the file, dropping `model`; with none on PATH there is no agent, the file is left as it is, and a turn says how to install one
 - the chat's agent picker writes `agent`, keeping the other keys; a change of agent drops `model` and `effort`, which belong to one agent
 - the chat's model and thinking pickers write `model` and `effort`, Default dropping the key
+- `mouse` (`"vibecad"`), `rotation` (`"turntable"`): the view's controls, written by the settings dialog, a default dropping the key
 - every key is optional; an unknown key or a bad value stops the app with an error
 
 ## app and projects
@@ -266,6 +267,13 @@
 - while the tab on screen builds, the view says so with a bar of the share of its features and meshes done, the same for a first build and a rebuild over the kept model; the build sends its count over an IPC channel, and the bar slides until the count arrives; an empty view keeps it full until the model is drawn
 - a tab's first build fits the camera to the model; a rebuild keeps the camera unless the model's bounds change, then fits again keeping the view direction
 - drag orbits; right drag or shift-drag pans; on a trackpad two-finger scroll pans and pinch zooms, and a mouse wheel zooms
+- the native menu's Settings item (`CmdOrCtrl+,`) opens the settings dialog, with tabs for View (mouse and rotation, picked apart) and Agent (agent, model, and thinking)
+- mouse Vibecad: as above, and middle drag zooms
+- mouse CATIA: middle drag pans, middle and right drag together orbits; left drag does nothing, so a trackpad orbits only with the view cube; right does nothing else
+- with either mouse, a middle click without a drag glides the view to center the point under it, the face hit or the depth of the target, which becomes the rotation center
+- rotation turntable keeps +Z up; trackball turns freely about the target and rolls the view, keeping the roll; like CATIA, while it turns a dashed circle shows around the rotation center, a drag starting inside it turns like a ball and one starting outside rolls about the view direction; switching to turntable, or a view cube turn, stands the view up again
+- while a trackball drag or a CATIA orbit turns the view, a red dot marks the rotation center
+- otherwise the rotation center is the model's center from the last fit
 - a view cube in the corner turns with the camera and shows the world axes; side labels read upright with +Z up, top and bottom with +Y up, and the camera matches; clicking a face, named like `render`'s views, an edge or a corner turns the camera to look from that side, keeping target and distance
 - the agent session survives a file switch, and each message names the file being viewed
 - opening another project is refused while the agent runs
@@ -403,6 +411,7 @@
 - wip: reference images: zoom the image
 - not yet verified: how close the agent places asked dims on real photos and sketches
 - wip: npm distribution. Node will not strip types under `node_modules`, so vibecad runs from this repo today; a release needs compiled output
+- todo: onboarding that asks which CAD the person used and presets the view controls from it
 - not yet verified: identical geometry across macOS, Linux and Windows; large assemblies; real microphone input; a successful codex turn
 
 ## revision history
@@ -473,3 +482,4 @@
 - 2026-12-08: add the section view: one clipping plane with a hatched cap, whose cut edges measure
 - 2026-12-21: chat messages show the images, pins and strokes sent with them
 - 2026-12-27: `solid.color()` colors a body in the app, `render` and STEP export
+- 2026-12-27: view controls: a CATIA mouse and a trackball rotation

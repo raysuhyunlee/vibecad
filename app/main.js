@@ -297,9 +297,19 @@ function createMenu() {
     { role: "windowMenu" },
     { role: "help", submenu: [] },
   ]);
+  const settingsItem = new MenuItem({
+    id: "settings",
+    label: "Settings...",
+    accelerator: "CmdOrCtrl+,",
+    click: () => {
+      if (win && !win.isDestroyed()) win.webContents.send("open-settings");
+    },
+  });
   updateMenuItem = new MenuItem({ id: "check-for-updates", label: "Check for Updates...", click: checkForUpdates });
-  const target = mac ? menu.items[0] : menu.items.find((item) => item.role === "help");
-  target.submenu.insert(mac ? 1 : 0, updateMenuItem);
+  const settingsTarget = mac ? menu.items[0] : menu.items.find((item) => item.role === "fileMenu");
+  settingsTarget.submenu.insert(mac ? 1 : 0, settingsItem);
+  const updateTarget = mac ? menu.items[0] : menu.items.find((item) => item.role === "help");
+  updateTarget.submenu.insert(mac ? 2 : 0, updateMenuItem);
   Menu.setApplicationMenu(menu);
 }
 

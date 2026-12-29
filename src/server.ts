@@ -6,7 +6,7 @@ import { constants as osConstants, homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AGENT_INFO, AGENTS, AgentRunner, type Catalog, chatMessages, cliCommand, installedAgents, INTRO, missingAgent, reloadPath } from "./agent.ts";
-import { saveAgent, saveModel } from "./config.ts";
+import { MICE, ROTATIONS, saveAgent, saveModel, saveView, type Mouse, type Rotation } from "./config.ts";
 import type { FaceInfo, Model } from "./eval.ts";
 import { buildDir, ensureDir, isFresh } from "./fs.ts";
 import { STEP_FILE } from "./lang.ts";
@@ -179,8 +179,11 @@ export async function serve(o: {
   agent: string | null;
   model?: string;
   effort?: string;
+  mouse?: Mouse;
+  rotation?: Rotation;
   print: (v: unknown) => void;
 }) {
+  let viewSettings = { mouse: o.mouse ?? "vibecad", rotation: o.rotation ?? "turntable" };
   // The picker in the chat replaces the runner. A model name belongs to one agent, so a switch drops it, as in the settings.
   let agent = new AgentRunner(o.agent, o.model, o.effort);
   // The agent's models, read in the background: claude's takes a moment to start.
@@ -233,6 +236,7 @@ export async function serve(o: {
     type: "hello", root, name: root && basename(root), ...project, ...entryState(), photos: root ? listPhotos() : [],
     log, running: agent.running, queued: queue.length, agent: agent.kind, agents: agents(),
     model: agent.model ?? null, effort: agent.effort ?? null, models: catalog.models, defaultModel: catalog.defaultModel ?? null, defaultEffort: catalog.defaultEffort ?? null,
+    ...viewSettings,
   });
   /** Starts talking to another agent: the chat shows that agent's session in this project. */
   const useAgent = (id: string) => {
@@ -832,6 +836,13 @@ export async function serve(o: {
         agent.model = model;
         agent.effort = effort;
         emit(hello());
+        return json(res, { ok: true });
+      }
+      if (path === "/view") {
+        const b = JSON.parse(await readBody(req));
+        if (!MICE.includes(b.mouse) || !ROTATIONS.includes(b.rotation)) return json(res, { error: "Unknown mouse or rotation." }, 400);
+        viewSettings = { mouse: b.mouse, rotation: b.rotation };
+        saveView(b.mouse, b.rotation);
         return json(res, { ok: true });
       }
       if (path === "/show") {

@@ -441,7 +441,7 @@ async function main() {
     if (agent && agent !== config.agent) saveAgent(agent);
     // A model and an effort belong to the configured agent, and saving another drops them.
     const same = agent === config.agent;
-    return serve({ agent, model: same ? config.model : undefined, effort: same ? config.effort : undefined, socket: o.socket, print });
+    return serve({ agent, model: same ? config.model : undefined, effort: same ? config.effort : undefined, mouse: config.mouse, rotation: config.rotation, socket: o.socket, print });
   }
   if (cmd === "show") return show(o.part, o.face, o.message);
 

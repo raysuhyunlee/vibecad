@@ -229,6 +229,49 @@
     <div id="history-list"></div>
     <div id="history-error" role="alert" hidden></div>
   </dialog>
+  <dialog id="settings" class="sheet" aria-label="Settings">
+    <header>
+      <span class="name">Settings</span>
+      <button id="settings-close" type="button" class="icon" aria-label="Close" title="Close"><svg><use href="#i-x"/></svg></button>
+    </header>
+    <div id="settings-tabs" role="tablist" aria-label="Settings sections">
+      <button type="button" role="tab" data-tab="view" aria-selected="true" aria-controls="settings-view">View</button>
+      <button type="button" role="tab" data-tab="agent" aria-selected="false" aria-controls="settings-agent">Agent</button>
+    </div>
+    <div id="settings-body">
+      <section id="settings-view" class="settings-panel" role="tabpanel" aria-label="View">
+        <div class="settings-group">
+          <div class="settings-row">
+            <span>Mouse controls</span>
+            <div class="segmented" role="group" aria-label="Mouse controls">
+              <button type="button" data-mouse="vibecad" aria-pressed="true">Vibecad</button>
+              <button type="button" data-mouse="catia" aria-pressed="false">CATIA</button>
+            </div>
+          </div>
+          <div id="settings-mouse-hint" class="settings-hint"></div>
+        </div>
+        <div class="settings-group">
+          <div class="settings-row">
+            <span>Rotation mode</span>
+            <div class="segmented" role="group" aria-label="Rotation mode">
+              <button type="button" data-rotation="turntable" aria-pressed="true">Turntable</button>
+              <button type="button" data-rotation="trackball" aria-pressed="false">Trackball</button>
+            </div>
+          </div>
+          <div id="settings-rotation-hint" class="settings-hint"></div>
+        </div>
+      </section>
+      <section id="settings-agent" class="settings-panel settings-grid" role="tabpanel" aria-label="Agent" hidden>
+        <label for="settings-agent-pick">Agent</label>
+        <select id="settings-agent-pick"></select>
+        <label for="settings-model-pick">Model</label>
+        <select id="settings-model-pick"></select>
+        <label for="settings-effort-pick">Thinking level</label>
+        <select id="settings-effort-pick"></select>
+      </section>
+      <div id="settings-error" role="alert" hidden></div>
+    </div>
+  </dialog>
   <div id="agent-menu" class="menu" role="menu" hidden></div>
   <div id="model-pop" role="dialog" tabindex="-1" aria-label="Model and thinking" hidden>
     <div id="effort-view">

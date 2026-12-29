@@ -24,7 +24,8 @@ scene.add(new THREE.HemisphereLight(0xffffff, 0x8a8f99, 1.6));
 const sun = new THREE.DirectionalLight(0xffffff, 1.6);
 scene.add(sun);
 const camera = new THREE.PerspectiveCamera(35, 1, 1, 1e5);
-camera.up.set(0, 0, 1);
+const Z_UP = new THREE.Vector3(0, 0, 1);
+camera.up.copy(Z_UP);
 camera.position.set(1, -1, 0.8);
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
@@ -560,7 +561,9 @@ function viewFrom(dir) {
   // Top and bottom keep +Y (back) up, like their labels.
   if (Math.abs(to.z) > 0.999) to.set(0, -1e-4 * Math.sign(to.z), Math.sign(to.z)).normalize();
   // The orientation orbit controls will hold there, so the hand-over does not jump.
-  const end = new THREE.Matrix4().lookAt(to, new THREE.Vector3(), camera.up);
+  // A trackball may have rolled the view; the cube's views stand upright with +Z up.
+  camera.up.copy(Z_UP);
+  const end = new THREE.Matrix4().lookAt(to, new THREE.Vector3(), Z_UP);
   gizmo.turn = {
     from: camera.quaternion.clone(),
     to: new THREE.Quaternion().setFromRotationMatrix(end),
@@ -1539,11 +1542,282 @@ $("section-flip").onclick = () => {
   renderSectionBar();
 };
 
+// --- View controls --------------------------------------------------------------
+// Mouse "vibecad": drag turns, right or shift drag pans, middle drag zooms, through orbit controls.
+// Mouse "catia": middle drag pans, middle and right drag turns; the left button only picks.
+// With either, a middle click centers the view on that point, which the view then turns around. Rotation "trackball" turns freely about the target, and outside its
+// circle rolls the view; "turntable" keeps +Z up. A drag the orbit controls do not make is a `turning`.
+const TRACKBALL = 0.4; // the trackball's radius, a share of the view's shorter side
+const viewControls = { mouse: "vibecad", rotation: "turntable" };
+let turning = null;
+function applyViewControls(next) {
+  const wasTrackball = viewControls.rotation === "trackball";
+  Object.assign(viewControls, next);
+  const catia = viewControls.mouse === "catia";
+  controls.mouseButtons = { LEFT: catia ? -1 : THREE.MOUSE.ROTATE, MIDDLE: catia ? -1 : THREE.MOUSE.DOLLY, RIGHT: catia ? -1 : THREE.MOUSE.PAN };
+  // A trackball drag is ours; orbit controls keep shift-drag panning.
+  controls.enableRotate = viewControls.rotation === "turntable";
+  if (wasTrackball && controls.enableRotate) camera.up.copy(Z_UP); // the view rights itself
+  renderSettings();
+}
+let settingsTab = "view";
+function settingsError(text) {
+  $("settings-error").textContent = text;
+  $("settings-error").hidden = !text;
+}
+function setSettingsTab(tab) {
+  settingsTab = tab;
+  for (const b of $("settings-tabs").querySelectorAll("button")) {
+    b.setAttribute("aria-selected", b.dataset.tab === tab);
+  }
+  $("settings-view").hidden = tab !== "view";
+  $("settings-agent").hidden = tab !== "agent";
+  settingsError("");
+}
+const MOUSE_HINTS = {
+  vibecad: [
+    { buttons: "L", action: "Orbit", input: "Left drag" },
+    { buttons: "R", action: "Pan", input: "Right / Shift drag" },
+    { buttons: "M", action: "Zoom", input: "Middle drag" },
+    { buttons: "C", action: "Center", input: "Middle click" },
+  ],
+  catia: [
+    { buttons: "MR", action: "Orbit", input: "Middle + Right drag" },
+    { buttons: "M", action: "Pan", input: "Middle drag" },
+    { buttons: "W", action: "Zoom", input: "Scroll / Pinch" },
+    { buttons: "C", action: "Center", input: "Middle click" },
+  ],
+};
+function mouseIcon(buttons) {
+  const l = buttons.includes("L") ? ' class="on"' : "";
+  const r = buttons.includes("R") ? ' class="on"' : "";
+  const m = buttons.includes("M") ? ' class="on"' : "";
+  const dot = buttons === "C" ? '<circle cx="11" cy="7.5" r="2.2" class="on"/>' : "";
+  const scroll = buttons === "W" ? '<path d="M11 4.2v6.6M9.3 5.7 11 4l1.7 1.7M9.3 9.3 11 11l1.7-1.7" class="accent" stroke-width="1.3"/>' : "";
+  return `<svg viewBox="0 0 22 26" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+    <rect x="3" y="1.5" width="16" height="23" rx="8"/>
+    <path d="M11 1.5v10H3.2A8 8 0 0 1 11 1.5Z"${l}/>
+    <path d="M11 1.5a8 8 0 0 1 7.8 10H11v-10Z"${r}/>
+    <rect x="9.4" y="4.5" width="3.2" height="6" rx="1.6" fill="var(--panel)"${m}/>
+    ${dot}${scroll}
+  </svg>`;
+}
+function renderMouseHint() {
+  const el = $("settings-mouse-hint");
+  el.innerHTML = MOUSE_HINTS[viewControls.mouse].map((h) => `
+    <div class="hint-item">
+      ${mouseIcon(h.buttons)}
+      <div class="hint-text"><strong>${h.action}</strong><span>${h.input}</span></div>
+    </div>`).join("");
+}
+function renderRotationHint() {
+  const el = $("settings-rotation-hint");
+  el.classList.add("rotation");
+  if (viewControls.rotation === "turntable") {
+    el.innerHTML = `
+      <svg class="hint-diagram" viewBox="0 0 44 44" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+        <line x1="22" y1="36" x2="22" y2="8" class="accent"/>
+        <polyline points="18 12 22 8 26 12" class="accent"/>
+        <ellipse cx="22" cy="24" rx="15" ry="6"/>
+        <circle cx="22" cy="24" r="2.2" fill="#e03131" stroke="none"/>
+      </svg>
+      <div class="hint-facts">
+        <div class="hint-fact"><strong>Orbits horizontally</strong></div>
+      </div>`;
+  } else {
+    el.innerHTML = `
+      <svg class="hint-diagram" viewBox="0 0 44 44" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+        <circle cx="22" cy="22" r="14" stroke-dasharray="4 3"/>
+        <path d="M12 24a12 12 0 0 1 18-6" class="accent"/>
+        <path d="M35 11a18 18 0 0 1 0 22" stroke-width="1.4"/>
+        <circle cx="22" cy="22" r="2.2" fill="#e03131" stroke="none"/>
+      </svg>
+      <div class="hint-facts">
+        <div class="hint-fact"><strong>Free 3D orbit</strong></div>
+      </div>`;
+  }
+}
+function renderSettings() {
+  for (const b of $("settings-view").querySelectorAll("button")) {
+    b.setAttribute("aria-pressed", b.dataset.mouse ? b.dataset.mouse === viewControls.mouse : b.dataset.rotation === viewControls.rotation);
+  }
+  renderMouseHint();
+  renderRotationHint();
+  const agentSel = $("settings-agent-pick");
+  agentSel.replaceChildren(...agents.map((a) => {
+    const opt = new Option(a.installed ? a.name : `${a.name} (Not installed)`, a.id, false, a.id === agentId);
+    opt.disabled = !a.installed;
+    return opt;
+  }));
+  agentSel.disabled = !agents.some((a) => a.installed);
+
+  const modelSel = $("settings-model-pick");
+  const modelDefault = modelState.defaultModel ? `Default (${nameOf(modelState.defaultModel)})` : "Default";
+  modelSel.replaceChildren(
+    new Option(modelDefault, "", false, !modelState.model),
+    ...modelState.models.map((m) => new Option(m.name, m.id, false, m.id === modelState.model)),
+  );
+  modelSel.disabled = agentSel.disabled || modelState.models.length === 0;
+
+  const effortSel = $("settings-effort-pick");
+  const levels = efforts();
+  const effortDefault = modelState.defaultEffort ?? current().entry?.defaultEffort;
+  const effortDefaultLabel = effortDefault ? `Default (${titleCase(effortDefault)})` : "Default";
+  effortSel.replaceChildren(
+    new Option(effortDefaultLabel, "", false, !modelState.effort),
+    ...levels.map((l) => new Option(titleCase(l), l, false, l === modelState.effort)),
+  );
+  effortSel.disabled = modelSel.disabled || levels.length === 0;
+}
+function openSettings() {
+  settingsError("");
+  setSettingsTab(settingsTab);
+  renderSettings();
+  if (!$("settings").open) $("settings").showModal();
+}
+window.vibecadDesktop?.onOpenSettings(openSettings);
+$("settings-close").onclick = () => $("settings").close();
+$("settings").addEventListener("click", (e) => {
+  if (e.target === $("settings")) $("settings").close();
+});
+for (const b of $("settings-tabs").querySelectorAll("button")) {
+  b.onclick = () => setSettingsTab(b.dataset.tab);
+}
+for (const b of $("settings-view").querySelectorAll("button")) {
+  b.onclick = () => {
+    settingsError("");
+    applyViewControls(b.dataset.mouse ? { mouse: b.dataset.mouse } : { rotation: b.dataset.rotation });
+    post("/view", viewControls).then(async (res) => {
+      if (!res.ok) settingsError((await res.json()).error);
+    });
+  };
+}
+$("settings-agent-pick").onchange = async (e) => {
+  settingsError("");
+  const res = await post("/agent", { id: e.target.value });
+  if (!res.ok) {
+    settingsError((await res.json()).error);
+    renderSettings();
+  }
+};
+$("settings-model-pick").onchange = (e) => {
+  settingsError("");
+  pickModel(e.target.value || null, modelState.effort);
+};
+$("settings-effort-pick").onchange = (e) => {
+  settingsError("");
+  pickModel(modelState.model, e.target.value || null);
+};
+
+const stagePoint = (e) => {
+  const r = stage.getBoundingClientRect();
+  return { x: e.clientX - r.left, y: e.clientY - r.top };
+};
+/** Starts a turning drag; `by` is "left" for a trackball drag, "catia" for the middle button. */
+function startTurning(e, by) {
+  gizmo.turn = null;
+  hover(null);
+  canvas.setPointerCapture(e.pointerId);
+  const p = stagePoint(e);
+  turning = { by, start: p, last: p, moved: false, rotating: false };
+  if (by === "left") beginRotate(p);
+}
+/** Fixes the trackball's circle where the rotation starts; starting outside it rolls. */
+function beginRotate(p) {
+  const c = project(controls.target);
+  const r = TRACKBALL * Math.min(stage.clientWidth, stage.clientHeight);
+  turning.rotating = true;
+  turning.circle = { x: c.x, y: c.y, r };
+  turning.roll = Math.hypot(p.x - c.x, p.y - c.y) > r;
+}
+function moveTurning(e) {
+  const t = turning;
+  const p = stagePoint(e);
+  if (Math.hypot(p.x - t.start.x, p.y - t.start.y) > CLICK_SLOP) t.moved = true;
+  if (t.by === "left") rotateView(t.last, p);
+  else if (e.buttons & 4 && e.buttons & 2) {
+    if (!t.rotating) beginRotate(p);
+    t.moved = true;
+    rotateView(t.last, p);
+  } else if (e.buttons & 4) {
+    t.rotating = false;
+    controls._pan(p.x - t.last.x, p.y - t.last.y);
+  }
+  t.last = p;
+}
+function endTurning(e) {
+  const t = turning;
+  turning = null;
+  if (t.by === "catia" && !t.moved && e.button === 1) centerOn(e);
+}
+/** Centers the view on the point under the pointer, gliding there with the pan damping; the view then turns around it. */
+function centerOn(e) {
+  const at = worldAt(e);
+  if (at) controls._panOffset.add(at.point.clone().sub(controls.target));
+}
+let middleDown = null; // a middle press the orbit controls zoom with, which is a click if it does not move
+function rotateView(from, to) {
+  if (viewControls.rotation === "turntable") {
+    // As orbit controls turn a drag.
+    const h = canvas.clientHeight;
+    controls._rotateLeft((2 * Math.PI * (to.x - from.x)) / h);
+    controls._rotateUp((2 * Math.PI * (to.y - from.y)) / h);
+    return;
+  }
+  const c = turning.circle;
+  let q;
+  if (turning.roll) {
+    const angle = (p) => Math.atan2(c.y - p.y, p.x - c.x);
+    q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), angle(to) - angle(from));
+  } else q = new THREE.Quaternion().setFromUnitVectors(onTrackball(from, c), onTrackball(to, c));
+  // q turns the model in camera space; the camera turns the other way about the target, in world space.
+  const world = camera.quaternion.clone().multiply(q.invert()).multiply(camera.quaternion.clone().invert());
+  camera.position.sub(controls.target).applyQuaternion(world).add(controls.target);
+  camera.quaternion.premultiply(world);
+  // Orbit controls aim the camera with its up each frame, so up follows the roll.
+  camera.up.set(0, 1, 0).applyQuaternion(camera.quaternion);
+}
+/** A screen point on the trackball, in camera space: a sphere inside, a hyperbola outside, so the rim turns smoothly. */
+function onTrackball(p, c) {
+  const x = (p.x - c.x) / c.r, y = (c.y - p.y) / c.r;
+  const d = x * x + y * y;
+  return new THREE.Vector3(x, y, d <= 0.5 ? Math.sqrt(1 - d) : 0.5 / Math.sqrt(d)).normalize();
+}
+/** The rotation center, with the trackball's circle in trackball rotation. */
+function drawTurning(ctx, scale) {
+  const c = turning.circle;
+  ctx.save();
+  ctx.scale(scale, scale);
+  if (viewControls.rotation === "trackball") {
+    ctx.beginPath();
+    ctx.arc(c.x, c.y, c.r, 0, 2 * Math.PI);
+    ctx.fillStyle = "rgb(128 128 128 / .1)";
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([6, 4]);
+    ctx.strokeStyle = "rgb(128 128 128 / .7)";
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  ctx.beginPath();
+  ctx.arc(c.x, c.y, 4, 0, 2 * Math.PI);
+  ctx.fillStyle = "#e03131";
+  ctx.fill();
+  ctx.restore();
+}
+
 // Pointer gestures: click measures, drag orbits; in draw mode, click pins a face and drag draws.
 let down = null;
 let stroke = null;
 const canvas = renderer.domElement;
+// The middle button must not start the browser's autoscroll.
+canvas.addEventListener("mousedown", (e) => e.button === 1 && e.preventDefault());
 canvas.addEventListener("pointerdown", (e) => {
+  if (e.button === 1 && controls.enabled) {
+    if (viewControls.mouse === "catia") return startTurning(e, "catia");
+    middleDown = stagePoint(e);
+    return;
+  }
   if (e.button !== 0) return;
   const corner = !drawMode && pickProfilePoint(e);
   if (corner) return startProfileDrag(e, corner);
@@ -1554,10 +1828,12 @@ canvas.addEventListener("pointerdown", (e) => {
     stroke = { points: [], faces: new Map() };
     canvas.setPointerCapture(e.pointerId);
     extendStroke(e);
-  }
+  } else if (viewControls.mouse === "vibecad" && viewControls.rotation === "trackball" && !e.shiftKey && controls.enabled) startTurning(e, "left");
 });
+canvas.addEventListener("pointercancel", () => (turning = null));
 canvas.addEventListener("pointermove", (e) => {
   if (stroke) return extendStroke(e);
+  if (turning) return moveTurning(e);
   if (dragging) return moveDrag(e);
   if (profileDrag) return moveProfileDrag(e);
   const corner = !e.buttons && !drawMode && pickProfilePoint(e);
@@ -1590,6 +1866,14 @@ stage.addEventListener("wheel", (e) => {
   controls._pan(-e.deltaX, -e.deltaY);
 }, { capture: true, passive: false });
 canvas.addEventListener("pointerup", (e) => {
+  if (turning?.by === "catia") return endTurning(e);
+  if (e.button === 1 && middleDown) {
+    const p = stagePoint(e);
+    if (Math.hypot(p.x - middleDown.x, p.y - middleDown.y) <= CLICK_SLOP) centerOn(e);
+    middleDown = null;
+    return;
+  }
+  if (turning) turning = null;
   if (dragging) return endDrag();
   if (profileDrag) return endProfileDrag();
   if (!down) return;
@@ -1689,6 +1973,7 @@ function frame(now) {
   const ctx = ink.getContext("2d");
   ctx.clearRect(0, 0, ink.width, ink.height);
   drawInk(ctx, devicePixelRatio);
+  if (turning?.rotating) drawTurning(ctx, devicePixelRatio);
   for (const r of refs) {
     if (!r.el) continue;
     const s = project(r.point);
@@ -3441,6 +3726,7 @@ function renderModel() {
   $("model").setAttribute("aria-label", `Model: ${modelName()}`);
   if (!show) hideModelPop();
   else if (!$("model-pop").hidden) renderModelPop();
+  if ($("settings").open) renderSettings();
 }
 /** Draws the slider at step i of levels; -1 draws no thumb, for the default. */
 function drawSlider(levels, i) {
@@ -3877,6 +4163,7 @@ events.onmessage = (ev) => {
     e.log.forEach(addMessage);
     agents = e.agents;
     agentId = e.agent;
+    applyViewControls({ mouse: e.mouse, rotation: e.rotation });
     modelState = { model: e.model, effort: e.effort, models: e.models, defaultModel: e.defaultModel, defaultEffort: e.defaultEffort };
     setRunning(e.running, e.queued);
     if (!desktopReady) {

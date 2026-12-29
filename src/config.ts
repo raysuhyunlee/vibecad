@@ -12,12 +12,23 @@ export interface Config {
   model?: string;
   /** The thinking level, as the agent names it. */
   effort?: string;
+  /** The mouse buttons of the view: "vibecad" (default) or "catia". */
+  mouse?: Mouse;
+  /** How a drag turns the view: "turntable" (default) or "trackball". */
+  rotation?: Rotation;
 }
+
+export const MICE = ["vibecad", "catia"] as const;
+export const ROTATIONS = ["turntable", "trackball"] as const;
+export type Mouse = (typeof MICE)[number];
+export type Rotation = (typeof ROTATIONS)[number];
 
 const VALID: Record<keyof Config, [(v: unknown) => boolean, string]> = {
   agent: [(v) => typeof v === "string", "a string"],
   model: [(v) => typeof v === "string", "a string"],
   effort: [(v) => typeof v === "string", "a string"],
+  mouse: [(v) => MICE.includes(v as Mouse), MICE.map((m) => `"${m}"`).join(" or ")],
+  rotation: [(v) => ROTATIONS.includes(v as Rotation), ROTATIONS.map((r) => `"${r}"`).join(" or ")],
 };
 
 const readFile = (): Record<string, unknown> => (existsSync(CONFIG_FILE) ? JSON.parse(readFileSync(CONFIG_FILE, "utf8")) : {});
@@ -46,6 +57,14 @@ export function saveModel(model: string | undefined, effort: string | undefined)
   delete file.model;
   delete file.effort;
   writeFile({ ...file, ...(model && { model }), ...(effort && { effort }) });
+}
+
+/** Saves the view's mouse and rotation picked in the app; a default drops its key. */
+export function saveView(mouse: Mouse, rotation: Rotation) {
+  const file = readFile();
+  delete file.mouse;
+  delete file.rotation;
+  writeFile({ ...file, ...(mouse !== "vibecad" && { mouse }), ...(rotation !== "turntable" && { rotation }) });
 }
 
 export function loadConfig(): Config {
