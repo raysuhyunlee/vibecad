@@ -32,6 +32,8 @@
       "viewer/**",
       "libs/**",
       "factories/**",
+      "examples/servo-bracket/**",
+      "!examples/servo-bracket/.vibecad/**",
       "package.json",
       "LICENSE",
       "THIRD_PARTY_NOTICES.md",

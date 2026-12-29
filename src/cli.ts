@@ -430,18 +430,28 @@ async function main() {
   if (cmd === "dev") {
     if (rest[0]) throw new CadError("DEV_TAKES_NO_FILE", "dev takes no file", undefined, "Open the project in the desktop app");
     if (!o.socket) throw new CadError("MISSING_SOCKET", "dev needs --socket", undefined, "Run the desktop app with npm run app");
-    const { loadConfig } = await import("./config.ts");
+    const { loadConfigWithWarnings, saveAgent } = await import("./config.ts");
     const { serve } = await import("./server.ts");
     const { installedAgents, pickAgent } = await import("./agent.ts");
-    const { saveAgent } = await import("./config.ts");
-    const config = loadConfig();
+    const { config, warnings } = loadConfigWithWarnings();
+    for (const w of warnings) console.error(`warning: ${w}`);
     const installed = installedAgents();
     const agent = pickAgent(config.agent, installed);
     // An agent found in place of none, or of a missing one, goes in the settings, which then show what runs.
     if (agent && agent !== config.agent) saveAgent(agent);
     // A model and an effort belong to the configured agent, and saving another drops them.
     const same = agent === config.agent;
-    return serve({ agent, model: same ? config.model : undefined, effort: same ? config.effort : undefined, mouse: config.mouse, rotation: config.rotation, socket: o.socket, print });
+    return serve({
+      agent,
+      model: same ? config.model : undefined,
+      effort: same ? config.effort : undefined,
+      mouse: config.mouse,
+      rotation: config.rotation,
+      onboarded: config.onboarded,
+      warnings,
+      socket: o.socket,
+      print,
+    });
   }
   if (cmd === "show") return show(o.part, o.face, o.message);
 

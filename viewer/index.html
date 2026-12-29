@@ -69,6 +69,11 @@
       <symbol id="i-grid" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
       <symbol id="i-section" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 20 7.5V16.5L12 21 4 16.5V7.5Z"/><path d="M4 12 12 7.5 20 12 12 16.5Z" fill="currentColor" fill-opacity=".35"/></symbol>
       <symbol id="i-flip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 20V4M3 8l4-4 4 4M17 4v16M13 16l4 4 4-4"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+      <symbol id="i-terminal" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></symbol>
+      <symbol id="i-arrow-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></symbol>
+      <symbol id="i-arrow-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></symbol>
       <symbol id="i-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></symbol>
     </defs>
   </svg>
@@ -135,8 +140,12 @@
       <div id="empty">
         <button id="open-first" class="button primary"><svg><use href="#i-folder"/></svg>Open project</button>
         <div id="empty-file" hidden>
-          <span>This file is empty. Add a photo or sketch to model it, or describe the part in the chat.</span>
+          <span>Add a photo or sketch, or type a prompt in the chat.</span>
           <button id="empty-photo" class="button primary"><svg><use href="#i-plus"/></svg>Add photo or sketch</button>
+          <div id="empty-prompts" aria-label="Example prompts">
+            <button type="button" class="prompt-chip" data-prompt="Make an SG90 servo bracket with 4 M3 mounting holes.">SG90 servo bracket</button>
+            <button type="button" class="prompt-chip" data-prompt="Make a 60x40x5 mm mounting plate with chamfered corners and 4 M4 corner holes.">60x40 mounting plate</button>
+          </div>
         </div>
         <div id="empty-text" hidden>
           <span id="empty-label"></span>
@@ -271,6 +280,79 @@
       </section>
       <div id="settings-error" role="alert" hidden></div>
     </div>
+    <footer class="sheet-footer">
+      <button id="restart-onboarding" type="button" class="button ghost"><svg><use href="#i-reset"/></svg>Restart onboarding</button>
+    </footer>
+  </dialog>
+  <dialog id="onboarding" aria-label="Welcome to Vibecad">
+    <div id="onboarding-top" class="onb-top">
+      <button id="onboarding-skip" type="button" class="button ghost">Skip</button>
+    </div>
+    <div id="onboarding-body">
+      <section class="onboarding-panel onb-welcome" data-step="0">
+        <div class="onb-hero-glow" aria-hidden="true"></div>
+        <img class="onb-hero-icon" src="/assets/icon.png" alt="Vibecad" width="84" height="84">
+        <div class="onb-welcome-copy">
+          <h2>Welcome to Vibecad</h2>
+          <p class="onb-sub">Design 3D parts in TypeScript with your coding agent.</p>
+        </div>
+        <button id="onboarding-start" type="button" class="button primary onb-cta">Get Started<svg><use href="#i-arrow-right"/></svg></button>
+      </section>
+      <section class="onboarding-panel" data-step="1" hidden>
+        <div class="onb-head-block">
+          <div class="onb-title-row">
+            <h2>First, let&rsquo;s connect an agent.</h2>
+          </div>
+          <p class="onb-sub">Vibecad works with Claude Code or Codex installed on your computer.</p>
+        </div>
+        <div id="onboarding-agents" role="radiogroup" aria-label="Agent"></div>
+        <div class="onb-recheck-row">
+          <button id="onboarding-agents-check" type="button" class="button ghost"><svg><use href="#i-reset"/></svg>Recheck agents</button>
+        </div>
+      </section>
+      <section class="onboarding-panel" data-step="2" hidden>
+        <div class="onb-title-row">
+          <h2>Which view style do you prefer?</h2>
+        </div>
+        <div id="onboarding-view-presets" class="onb-card-grid" role="radiogroup" aria-label="View style"></div>
+      </section>
+      <section class="onboarding-panel" data-step="3" hidden>
+        <div class="onb-title-row">
+          <h2>How would you like to start?</h2>
+        </div>
+        <div id="onboarding-start-actions">
+          <button id="onboarding-sample" type="button" class="onb-action primary">
+            <span class="onb-action-icon"><svg><use href="#i-assembly"/></svg></span>
+            <span class="onb-action-text">
+              <strong>Try sample project</strong>
+            </span>
+            <span class="onb-action-tail"><svg><use href="#i-arrow-right"/></svg></span>
+          </button>
+          <button id="onboarding-open" type="button" class="onb-action">
+            <span class="onb-action-icon"><svg><use href="#i-folder"/></svg></span>
+            <span class="onb-action-text">
+              <strong>Open folder</strong>
+            </span>
+            <span class="onb-action-tail"><svg><use href="#i-arrow-right"/></svg></span>
+          </button>
+        </div>
+      </section>
+      <div id="onboarding-error" role="alert" hidden></div>
+    </div>
+    <footer class="onb-footer">
+      <div class="onb-footer-left">
+        <button id="onboarding-back" type="button" class="icon" aria-label="Back" title="Back" hidden><svg><use href="#i-arrow-left"/></svg></button>
+      </div>
+      <div id="onboarding-steps" role="status" aria-label="Step 1 of 4">
+        <span class="onb-ind" data-step="0" aria-current="step"></span>
+        <span class="onb-ind" data-step="1"></span>
+        <span class="onb-ind" data-step="2"></span>
+        <span class="onb-ind" data-step="3"></span>
+      </div>
+      <div class="onb-footer-right">
+        <button id="onboarding-next" type="button" class="button primary" hidden>Next<svg><use href="#i-arrow-right"/></svg></button>
+      </div>
+    </footer>
   </dialog>
   <div id="agent-menu" class="menu" role="menu" hidden></div>
   <div id="model-pop" role="dialog" tabindex="-1" aria-label="Model and thinking" hidden>

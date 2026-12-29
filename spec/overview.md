@@ -223,7 +223,8 @@
 - the chat's agent picker writes `agent`, keeping the other keys; a change of agent drops `model` and `effort`, which belong to one agent
 - the chat's model and thinking pickers write `model` and `effort`, Default dropping the key
 - `mouse` (`"vibecad"`), `rotation` (`"turntable"`): the view's controls, written by the settings dialog, a default dropping the key
-- every key is optional; an unknown key or a bad value stops the app with an error
+- `onboarded` (unset): set to `true` once the welcome onboarding is finished or skipped; restarting it drops the key
+- every key is optional; invalid JSON, an unknown key, or a bad value logs a warning and shows it in the viewer banner while valid settings still load
 
 ## app and projects
 
@@ -249,7 +250,7 @@
 - the left panel lists the root's `*.cad.ts` and STEP files, skipping dot folders and `node_modules`, and updates as files change
 - selecting a file opens it in a tab; a project opens on `main.cad.ts` when it has one
 - the new-file button takes a name or `folder/name`, creates an empty `.cad.ts` and opens it; a name that exists, leaves the root, or goes through a dot folder is refused
-- an empty file is not built: its model view offers to add a photo or sketch, or to describe the part in the chat
+- an empty file (or an empty project folder with no files yet) is not built: its view offers to add a photo or sketch, or click an example prompt to type in the chat; sending a prompt works without an open file and auto-opens the first file created, while uploading a photo in an empty project lazily creates `main.cad.ts`
 - a tab shows a fresh kept build without a rebuild, so a file reopened after a restart renders at once
 - a tab shown with an out-of-date build does not show it: it builds as if for the first time
 - only the tab on screen holds its build in memory; the others read theirs from disk when shown
@@ -268,7 +269,8 @@
 - while the tab on screen builds, the view says so with a bar of the share of its features and meshes done, the same for a first build and a rebuild over the kept model; the build sends its count over an IPC channel, and the bar slides until the count arrives; an empty view keeps it full until the model is drawn
 - a tab's first build fits the camera to the model; a rebuild keeps the camera unless the model's bounds change, then fits again keeping the view direction
 - drag orbits; right drag or shift-drag pans; on a trackpad two-finger scroll pans and pinch zooms, and a mouse wheel zooms
-- the native menu's Settings item (`CmdOrCtrl+,`) opens the settings dialog, with tabs for View (mouse and rotation, picked apart) and Agent (agent, model, and thinking)
+- the native menu's Settings item (`CmdOrCtrl+,`) opens the settings dialog, with tabs for View (mouse and rotation, picked apart) and Agent (agent, model, and thinking), plus a Restart onboarding button
+- on first launch (when `onboarded` is unset), a 4-step welcome onboarding flow guides: (0) Welcome screen with the app icon, Skip, and Get Started, (1) agent CLI detection and selection with Recheck agents, (2) a view preset (`Vibecad` = vibecad mouse + turntable, or `CATIA` = catia mouse + trackball), and (3) starting with either the bundled `servo-bracket` sample or opening a folder
 - mouse Vibecad: as above, and middle drag zooms
 - mouse CATIA: middle drag pans, middle and right drag together orbits; left drag does nothing, so a trackpad orbits only with the view cube; right does nothing else
 - with either mouse, a middle click without a drag glides the view to center the point under it, the face hit or the depth of the target, which becomes the rotation center
@@ -412,7 +414,6 @@
 - wip: reference images: zoom the image
 - not yet verified: how close the agent places asked dims on real photos and sketches
 - wip: npm distribution. Node will not strip types under `node_modules`, so vibecad runs from this repo today; a release needs compiled output
-- todo: onboarding that asks which CAD the person used and presets the view controls from it
 - not yet verified: identical geometry across macOS, Linux and Windows; large assemblies; real microphone input; a successful codex turn
 
 ## revision history

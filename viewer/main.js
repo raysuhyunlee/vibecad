@@ -1621,8 +1621,7 @@ function mouseIcon(buttons, glyph) {
     ${dot}${extra}
   </svg>`;
 }
-function renderMouseHint() {
-  const el = $("settings-mouse-hint");
+function renderMouseHint(el = $("settings-mouse-hint")) {
   const note = viewControls.mouse === "catia"
     ? '<div class="hint-note">Mouse recommended (may not work well on a trackpad).</div>'
     : "";
@@ -1632,8 +1631,7 @@ function renderMouseHint() {
       <div class="hint-text"><strong>${h.action}</strong><span>${h.input}</span></div>
     </div>`).join("") + note;
 }
-function renderRotationHint() {
-  const el = $("settings-rotation-hint");
+function renderRotationHint(el = $("settings-rotation-hint")) {
   el.classList.add("rotation");
   if (viewControls.rotation === "turntable") {
     el.innerHTML = `
@@ -1730,6 +1728,276 @@ $("settings-effort-pick").onchange = (e) => {
   settingsError("");
   pickModel(modelState.model, e.target.value || null);
 };
+
+// --- Onboarding & inline hints ----------------------------------------------
+let onboarded = true;
+let onboardingStep = 0;
+let configWarningShown = false;
+
+function onboardingError(text) {
+  $("onboarding-error").textContent = text;
+  $("onboarding-error").hidden = !text;
+}
+function radioBadge() {
+  const el = document.createElement("span");
+  el.className = "onb-radio";
+  el.setAttribute("aria-hidden", "true");
+  el.innerHTML = '<svg><use href="#i-check"/></svg>';
+  return el;
+}
+function renderOnboardingAgents() {
+  const list = $("onboarding-agents");
+  list.replaceChildren(...agents.map((a) => {
+    const selected = a.installed && a.id === agentId;
+    const card = document.createElement(a.installed ? "button" : "div");
+    card.className = "onb-agent" + (selected ? " selected" : "") + (a.installed ? "" : " missing");
+    if (a.installed) {
+      card.type = "button";
+      card.setAttribute("role", "radio");
+      card.setAttribute("aria-checked", String(selected));
+      card.onclick = async () => {
+        if (a.id === agentId) return;
+        onboardingError("");
+        try {
+          const res = await post("/agent", { id: a.id });
+          if (!res.ok) onboardingError((await res.json()).error);
+        } catch {
+          onboardingError("Could not switch agent because the server did not respond. Restart Vibecad and try again.");
+        }
+      };
+    }
+
+    const top = document.createElement("div");
+    top.className = "onb-agent-top";
+
+    const icon = document.createElement("span");
+    icon.className = "onb-agent-icon";
+    icon.innerHTML = '<svg><use href="#i-terminal"/></svg>' + (a.installed ? '<span class="onb-dot" aria-hidden="true"></span>' : "");
+
+    const meta = document.createElement("div");
+    meta.className = "onb-agent-meta";
+    const name = document.createElement("strong");
+    name.textContent = a.name;
+    const sub = document.createElement("span");
+    sub.textContent = a.installed ? "Installed" : "Not installed";
+    meta.append(name, sub);
+
+    top.append(icon, meta);
+    if (a.installed) top.append(radioBadge());
+    card.append(top);
+
+    if (!a.installed) {
+      const cmd = document.createElement("div");
+      cmd.className = "onb-cmd";
+      const code = document.createElement("code");
+      code.textContent = a.install;
+      const copy = document.createElement("button");
+      copy.type = "button";
+      copy.className = "icon";
+      copy.setAttribute("aria-label", `Copy ${a.name} install command`);
+      copy.title = "Copy command";
+      copy.innerHTML = '<svg><use href="#i-copy"/></svg>';
+      copy.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(a.install);
+          copy.classList.add("copied");
+          copy.innerHTML = '<svg><use href="#i-check"/></svg>';
+          setTimeout(() => {
+            copy.classList.remove("copied");
+            copy.innerHTML = '<svg><use href="#i-copy"/></svg>';
+          }, 1400);
+        } catch {
+          onboardingError("Could not copy to clipboard. Select the command and copy it manually.");
+        }
+      };
+      cmd.append(code, copy);
+      card.append(cmd);
+    }
+
+    return card;
+  }));
+}
+function orbitDiagramSvg(mode) {
+  if (mode === "turntable") {
+    return `<svg class="hint-diagram" viewBox="0 0 44 44" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+      <line x1="22" y1="36" x2="22" y2="8" class="accent"/>
+      <polyline points="18 12 22 8 26 12" class="accent"/>
+      <ellipse cx="22" cy="24" rx="15" ry="6"/>
+      <circle cx="22" cy="24" r="2.2" fill="#e03131" stroke="none"/>
+    </svg>`;
+  }
+  return `<svg class="hint-diagram" viewBox="0 0 44 44" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+    <circle cx="22" cy="22" r="14" stroke-dasharray="4 3"/>
+    <path d="M12 24a12 12 0 0 1 18-6" class="accent"/>
+    <path d="M35 11a18 18 0 0 1 0 22" stroke-width="1.4"/>
+    <circle cx="22" cy="22" r="2.2" fill="#e03131" stroke="none"/>
+  </svg>`;
+}
+async function pickOnboardingView(patch) {
+  onboardingError("");
+  const next = { ...viewControls, ...patch };
+  applyViewControls(next);
+  renderOnboardingView();
+  try {
+    const res = await post("/view", next);
+    if (!res.ok) onboardingError((await res.json()).error);
+  } catch {
+    onboardingError("Could not save view controls because the server did not respond. Restart Vibecad and try again.");
+  }
+}
+function renderOnboardingView() {
+  const grid = $("onboarding-view-presets");
+  const presets = [
+    { id: "vibecad", title: "Vibecad", mouse: "vibecad", rotation: "turntable", orbitTitle: "Turntable", orbitSub: "Z-up horizontal" },
+    { id: "catia", title: "CATIA", mouse: "catia", rotation: "trackball", orbitTitle: "Trackball", orbitSub: "Free 3D roll", note: "Mouse recommended" },
+  ];
+  grid.replaceChildren(...presets.map((p) => {
+    const selected = viewControls.mouse === p.mouse && viewControls.rotation === p.rotation;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "onb-choice";
+    btn.setAttribute("role", "radio");
+    btn.setAttribute("aria-checked", String(selected));
+    btn.onclick = () => void pickOnboardingView({ mouse: p.mouse, rotation: p.rotation });
+
+    const head = document.createElement("div");
+    head.className = "onb-choice-head";
+    const title = document.createElement("strong");
+    title.textContent = p.title;
+    head.append(title, radioBadge());
+
+    const hints = document.createElement("div");
+    hints.className = "onb-mouse-list";
+    hints.innerHTML = MOUSE_HINTS[p.mouse].slice(0, 3).map((h) => `
+      <div class="onb-mouse-row">
+        ${mouseIcon(h.buttons, h.glyph)}
+        <strong>${h.action}</strong>
+        <span>${h.input}</span>
+      </div>`).join("");
+
+    const orbit = document.createElement("div");
+    orbit.className = "onb-orbit-row";
+    orbit.innerHTML = orbitDiagramSvg(p.rotation);
+    const orbitText = document.createElement("div");
+    orbitText.className = "onb-orbit-text";
+    const oTitle = document.createElement("strong");
+    oTitle.textContent = p.orbitTitle;
+    const oSub = document.createElement("span");
+    oSub.textContent = p.orbitSub;
+    orbitText.append(oTitle, oSub);
+    orbit.append(orbitText);
+
+    btn.append(head, hints, orbit);
+    if (p.note) {
+      const note = document.createElement("div");
+      note.className = "onb-mouse-note";
+      note.textContent = p.note;
+      btn.append(note);
+    }
+    return btn;
+  }));
+}
+function renderOnboarding() {
+  onboardingError("");
+  const steps = $("onboarding-steps");
+  steps.setAttribute("aria-label", `Step ${onboardingStep + 1} of 4`);
+  for (const ind of steps.querySelectorAll(".onb-ind")) {
+    const s = Number(ind.dataset.step);
+    if (s === onboardingStep) ind.setAttribute("aria-current", "step");
+    else ind.removeAttribute("aria-current");
+  }
+  for (const panel of $("onboarding").querySelectorAll(".onboarding-panel")) {
+    panel.hidden = Number(panel.dataset.step) !== onboardingStep;
+  }
+  $("onboarding-top").hidden = onboardingStep !== 0;
+  $("onboarding-back").hidden = onboardingStep === 0;
+  $("onboarding-next").hidden = onboardingStep === 0 || onboardingStep === 3;
+  renderOnboardingAgents();
+  renderOnboardingView();
+}
+function openOnboarding(step = 0) {
+  onboardingStep = step;
+  renderOnboarding();
+  if (!$("onboarding").open) $("onboarding").showModal();
+}
+async function finishOnboarding() {
+  onboarded = true;
+  if ($("onboarding").open) $("onboarding").close();
+  await post("/onboarding", { done: true });
+}
+$("onboarding").addEventListener("cancel", (e) => {
+  e.preventDefault();
+  void finishOnboarding();
+});
+$("onboarding-skip").onclick = finishOnboarding;
+$("onboarding-start").onclick = () => {
+  onboardingStep = 1;
+  renderOnboarding();
+};
+$("onboarding-back").onclick = () => {
+  onboardingStep = Math.max(0, onboardingStep - 1);
+  renderOnboarding();
+};
+$("onboarding-next").onclick = () => {
+  onboardingStep = Math.min(3, onboardingStep + 1);
+  renderOnboarding();
+};
+$("onboarding-agents-check").onclick = async () => {
+  const b = $("onboarding-agents-check");
+  b.disabled = true;
+  b.classList.add("spinning");
+  onboardingError("");
+  try {
+    const res = await post("/agents", {});
+    const d = await res.json();
+    if (!res.ok) return onboardingError(d.error);
+  } catch {
+    onboardingError("Agent check failed because the server did not respond. Restart Vibecad and try again.");
+  } finally {
+    b.classList.remove("spinning");
+    b.disabled = false;
+  }
+};
+$("onboarding-sample").onclick = async () => {
+  const b = $("onboarding-sample");
+  const tail = b.querySelector(".onb-action-tail");
+  b.disabled = true;
+  tail.classList.add("spinning");
+  tail.innerHTML = '<svg><use href="#i-reset"/></svg>';
+  onboardingError("");
+  try {
+    const res = await post("/project/sample", {});
+    if (!res.ok) {
+      onboardingError((await res.json()).error);
+      return;
+    }
+    await finishOnboarding();
+  } catch {
+    onboardingError("Could not open the sample project because the server did not respond. Restart Vibecad or open a folder instead.");
+  } finally {
+    tail.classList.remove("spinning");
+    tail.innerHTML = '<svg><use href="#i-arrow-right"/></svg>';
+    b.disabled = false;
+  }
+};
+$("onboarding-open").onclick = async () => {
+  onboardingError("");
+  await finishOnboarding();
+  await openProject();
+};
+$("restart-onboarding").onclick = async () => {
+  $("settings").close();
+  onboarded = false;
+  await post("/onboarding", { done: false });
+  openOnboarding(0);
+};
+for (const chip of $("empty-prompts").querySelectorAll(".prompt-chip")) {
+  chip.onclick = () => {
+    const input = $("input");
+    input.value = chip.dataset.prompt ?? "";
+    input.focus();
+  };
+}
 
 const stagePoint = (e) => {
   const r = stage.getBoundingClientRect();
@@ -2933,7 +3201,9 @@ function showProgress(on, done, total) {
   bar.firstElementChild.style.width = value === undefined ? "" : `${value}%`;
 }
 function renderEmpty() {
-  const blank = !!opened.tabs.find((t) => t.file === opened.entry)?.empty && view === "model";
+  const blankProject = !!opened.root && !opened.entry && opened.files.length === 0 && view === "model";
+  const blankFile = !!opened.tabs.find((t) => t.file === opened.entry)?.empty && view === "model";
+  const blank = blankProject || blankFile;
   const text = !opened.root || blank ? "" : !opened.entry ? "Create or select a file" : buildPending || drawing ? "Building..." : "";
   $("open-first").hidden = !!opened.root;
   $("empty-file").hidden = !blank;
@@ -3537,7 +3807,8 @@ async function addPhoto(file) {
   const res = await post("/photo", { name: file.name, image: c.toDataURL("image/jpeg", 0.9), size: [c.width, c.height] });
   const d = await res.json();
   if (!res.ok) return showBanner({ message: d.error });
-  if (!photoList.some((p) => p.name === d.name)) photoList.push({ name: d.name, entry: opened.entry, asked: 0 });
+  const targetEntry = d.entry ?? opened.entry;
+  if (!photoList.some((p) => p.name === d.name)) photoList.push({ name: d.name, entry: targetEntry, asked: 0 });
   added.add(d.name);
   view = "images"; // the browser shows what was just added
   renderAdded();
@@ -3909,7 +4180,7 @@ function updateSend() {
   send.title = label;
   send.querySelector("use").setAttribute("href", stop ? "#i-stop" : "#i-send");
   send.dataset.stop = stop ? "1" : "";
-  const target = opened.entry || photo.name;
+  const target = opened.entry || photo.name || !!opened.root;
   send.disabled = !stop && !target;
   input.disabled = !target;
   $("mic").disabled = !target || $("composer").classList.contains("transcribing");
@@ -3939,7 +4210,7 @@ async function send() {
   const text = input.value.trim();
   const changed = dimsChanged();
   const images = addedHere();
-  if (!opened.entry && !photo.name) return;
+  if (!opened.root) return;
   if (!text && !changed.length && !images.length) return;
   const body = { text, refs: payload(), pose: movedJoints(), ...(model && { screenshot: screenshot() }) };
   if (refs.length) body.marked = true;
@@ -4187,7 +4458,18 @@ events.onmessage = (ev) => {
     agentId = e.agent;
     applyViewControls({ mouse: e.mouse, rotation: e.rotation });
     modelState = { model: e.model, effort: e.effort, models: e.models, defaultModel: e.defaultModel, defaultEffort: e.defaultEffort };
+    onboarded = e.onboarded !== false;
     setRunning(e.running, e.queued);
+    if ($("onboarding").open) {
+      renderOnboardingAgents();
+      renderOnboardingView();
+    } else if (!desktopReady && !onboarded) {
+      openOnboarding(0);
+    }
+    if (!configWarningShown && e.configWarnings?.length) {
+      configWarningShown = true;
+      showBanner({ message: `Some settings in config.json were ignored: ${e.configWarnings.join("; ")}. Fix or remove them to silence this warning.` });
+    }
     if (!desktopReady) {
       desktopReady = true;
       requestAnimationFrame(() => window.vibecadDesktop?.ready());
@@ -4199,6 +4481,7 @@ events.onmessage = (ev) => {
   } else if (e.type === "files") {
     opened = { ...opened, files: e.files, truncated: e.truncated };
     renderTree();
+    renderEmpty();
   } else if (e.type === "photos") {
     photosChanged(e);
   } else if (e.type === "message") {

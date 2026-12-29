@@ -342,16 +342,72 @@ export default part("S", () => box(1, 1, 1))();
   }
 });
 
-test("a bad setting stops the app and names the file", async () => {
-  for (const [config, text] of [[{ agent: 1 }, "agent"], [{ typo: 1 }, "typo"]] as const) {
+test("a bad setting warns and is ignored while valid settings still load", async () => {
+  for (const [config, text] of [[{ agent: 1, mouse: "catia" }, "agent"], [{ typo: 1, rotation: "trackball" }, "typo"]] as const) {
     const child = startApp(config, "bad");
-    let out = "";
-    child.stdout.on("data", (d) => (out += d));
-    assert.equal(await new Promise((ok) => child.on("close", ok)), 1);
-    const { error } = JSON.parse(out);
-    assert.equal(error.code, "BAD_CONFIG");
-    assert.match(error.message, new RegExp(text));
-    assert.match(error.message, /config\.json/);
+    const host = "bad";
+    try {
+      await new Promise((ok) => child.stdout.once("data", ok));
+      const res = await fetch(`http://${host}/events`);
+      const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+      let textOut = "";
+      while (!textOut.includes("\n\n")) textOut += (await reader.read()).value;
+      await reader.cancel();
+      const hello = JSON.parse(textOut.slice(6, textOut.indexOf("\n\n")));
+      assert.ok(Array.isArray(hello.configWarnings) && hello.configWarnings.length === 1);
+      assert.match(hello.configWarnings[0], new RegExp(text));
+      assert.match(hello.configWarnings[0], /config\.json/);
+      if ("mouse" in config) assert.equal(hello.mouse, "catia");
+      if ("rotation" in config) assert.equal(hello.rotation, "trackball");
+    } finally {
+      child.kill();
+    }
+  }
+});
+
+test("onboarding state persists and can be restarted", async () => {
+  const child = startApp({}, "onboard");
+  const host = "onboard";
+  const ask = (path: string, body: unknown) => fetch(`http://${host}${path}`, { method: "POST", body: JSON.stringify(body) });
+  const hello = async () => {
+    const res = await fetch(`http://${host}/events`);
+    const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let text = "";
+    while (!text.includes("\n\n")) text += (await reader.read()).value;
+    await reader.cancel();
+    return JSON.parse(text.slice(6, text.indexOf("\n\n")));
+  };
+  try {
+    await new Promise((ok) => child.stdout.once("data", ok));
+    assert.equal((await hello()).onboarded, false);
+    assert.equal((await ask("/onboarding", { done: true })).status, 200);
+    assert.equal((await hello()).onboarded, true);
+    assert.equal(JSON.parse(readFileSync(join(child.home, ".vibecad/config.json"), "utf8")).onboarded, true);
+    assert.equal((await ask("/onboarding", { done: false })).status, 200);
+    assert.equal((await hello()).onboarded, false);
+    assert.equal(JSON.parse(readFileSync(join(child.home, ".vibecad/config.json"), "utf8")).onboarded, undefined);
+  } finally {
+    child.kill();
+  }
+});
+
+test("an empty project folder creates no file on open, and lazily creates main.cad.ts on photo upload", async () => {
+  const emptyDir = realpathSync(mkdtempSync(join(tmpdir(), "vibecad-empty-")));
+  const child = startApp({ onboarded: true }, "emptyproj");
+  const host = "emptyproj";
+  const ask = (path: string, body: unknown) => fetch(`http://${host}${path}`, { method: "POST", body: JSON.stringify(body) });
+  try {
+    await new Promise((ok) => child.stdout.once("data", ok));
+    assert.equal((await ask("/project", { path: emptyDir })).status, 200);
+    assert.equal(existsSync(join(emptyDir, "main.cad.ts")), false, "opening an empty folder creates no main.cad.ts");
+    const jpeg = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==";
+    const up = await ask("/photo", { name: "sketch.jpg", image: jpeg, size: [10, 10] });
+    assert.equal(up.status, 200);
+    assert.equal((await up.json() as any).entry, "main.cad.ts");
+    assert.equal(existsSync(join(emptyDir, "main.cad.ts")), true, "uploading a photo lazily creates main.cad.ts");
+  } finally {
+    child.kill();
+    rmSync(emptyDir, { recursive: true, force: true });
   }
 });
 

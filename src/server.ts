@@ -1,12 +1,12 @@
 // The live preview server: rebuilds on save, and carries human feedback to the agent.
 import { spawn, type ChildProcess } from "node:child_process";
-import { accessSync, constants, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
+import { accessSync, constants, cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { constants as osConstants, homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AGENT_INFO, AGENTS, AgentRunner, type Catalog, chatMessages, cliCommand, installedAgents, INTRO, missingAgent, reloadPath } from "./agent.ts";
-import { MICE, ROTATIONS, saveAgent, saveModel, saveView, type Mouse, type Rotation } from "./config.ts";
+import { MICE, ROTATIONS, saveAgent, saveModel, saveOnboarded, saveView, type Mouse, type Rotation } from "./config.ts";
 import type { FaceInfo, Model } from "./eval.ts";
 import { buildDir, ensureDir, isFresh } from "./fs.ts";
 import { STEP_FILE } from "./lang.ts";
@@ -17,10 +17,12 @@ import { loadVoice, transcribe, voiceReady } from "./voice.ts";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CLI = resolve(HERE, "cli.ts");
 const VIEWER = resolve(HERE, "../viewer");
+const APP_ASSETS = resolve(HERE, "../app/assets");
 const THREE_ROOT = resolve(dirname(fileURLToPath(import.meta.resolve("three"))), "..");
 const MAX_BODY = 32 * 1024 * 1024;
 const DEV_FILE = ".vibecad/dev.json";
 const TUTORIAL = resolve(HERE, "../docs/tutorial.md");
+const SAMPLE_PROJECT = resolve(HERE, "../examples/servo-bracket");
 const MAX_FILES = 2000; // keeps an accidental open of a huge folder responsive
 const MAX_DIRS = 5000;
 const ENTRY_SUFFIX = ".cad.ts";
@@ -29,6 +31,7 @@ const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
+  ".png": "image/png",
 };
 
 /** An open file. Its build lives on disk; only the tab on screen holds it in memory. */
@@ -181,9 +184,13 @@ export async function serve(o: {
   effort?: string;
   mouse?: Mouse;
   rotation?: Rotation;
+  onboarded?: boolean;
+  warnings?: string[];
   print: (v: unknown) => void;
 }) {
   let viewSettings = { mouse: o.mouse ?? "vibecad", rotation: o.rotation ?? "turntable" };
+  let onboarded = !!o.onboarded;
+  const configWarnings = o.warnings ?? [];
   // The picker in the chat replaces the runner. A model name belongs to one agent, so a switch drops it, as in the settings.
   let agent = new AgentRunner(o.agent, o.model, o.effort);
   // The agent's models, read in the background: claude's takes a moment to start.
@@ -237,6 +244,8 @@ export async function serve(o: {
     log, running: agent.running, queued: queue.length, agent: agent.kind, agents: agents(),
     model: agent.model ?? null, effort: agent.effort ?? null, models: catalog.models, defaultModel: catalog.defaultModel ?? null, defaultEffort: catalog.defaultEffort ?? null,
     ...viewSettings,
+    onboarded,
+    configWarnings,
   });
   /** Starts talking to another agent: the chat shows that agent's session in this project. */
   const useAgent = (id: string) => {
@@ -393,8 +402,14 @@ export async function serve(o: {
     filesTimer = setTimeout(() => {
       const next = listFiles();
       if (JSON.stringify(next) !== JSON.stringify(project)) {
+        const hadNone = project.files.length === 0;
         project = next;
         emit({ type: "files", ...project });
+        // Auto-open the first file created in a previously empty project.
+        if (hadNone && !entry && next.files.length) {
+          switchTo(next.files.find((f) => f === `main${ENTRY_SUFFIX}`) ?? next.files[0]);
+          emit({ type: "entry", ...entryState() });
+        }
       }
       for (const file of [...tabs.keys()]) if (!existsSync(file)) closeTab(file);
     }, 200);
@@ -591,6 +606,10 @@ export async function serve(o: {
           const target = resolve(VIEWER, path.slice(8));
           return inside(VIEWER, target) ? file(res, target) : json(res, { error: "Not found" }, 404);
         }
+        if (path.startsWith("/assets/")) {
+          const target = resolve(APP_ASSETS, path.slice(8));
+          return inside(APP_ASSETS, target) ? file(res, target) : json(res, { error: "Not found" }, 404);
+        }
         if (path.startsWith("/vendor/three/")) {
           const target = resolve(THREE_ROOT, path.slice(14));
           return inside(THREE_ROOT, target) ? file(res, target) : json(res, { error: "Not found" }, 404);
@@ -612,6 +631,27 @@ export async function serve(o: {
         } catch (e) {
           return json(res, { error: e instanceof Error ? e.message : String(e) }, 500);
         }
+      }
+      if (path === "/project/sample") {
+        if (agent.running) return json(res, { error: "Stop the agent before opening another project." }, 409);
+        if (!existsSync(SAMPLE_PROJECT)) return json(res, { error: "Sample project is not available in this build." }, 404);
+        const target = join(homedir(), ".vibecad", "examples", "servo-bracket");
+        if (!existsSync(join(target, "main.cad.ts"))) {
+          ensureDir(dirname(target));
+          cpSync(SAMPLE_PROJECT, target, {
+            recursive: true,
+            filter: (src) => basename(src) !== ".vibecad",
+          });
+        }
+        openProject(target, undefined, undefined);
+        return json(res, { ok: true, path: target });
+      }
+      if (path === "/onboarding") {
+        const b = JSON.parse(await readBody(req));
+        onboarded = b.done === true;
+        saveOnboarded(onboarded);
+        emit(hello());
+        return json(res, { ok: true, onboarded });
       }
       if (path === "/project") {
         const b = JSON.parse(await readBody(req));
@@ -652,19 +692,27 @@ export async function serve(o: {
       }
       if (path === "/photo") {
         if (!root) return json(res, { error: "Open a project first" }, 409);
-        if (!entry) return json(res, { error: "Open or create a file first" }, 409);
         const b = JSON.parse(await readBody(req));
         const size = point(b.size);
         if (typeof b.image !== "string" || !b.image.startsWith("data:image/jpeg;base64,") || !size) {
           return json(res, { error: "The image must be a JPEG with its size" }, 400);
+        }
+        // Photos attach to an entry file; seed main.cad.ts only when the person actually adds one in an empty project.
+        if (!entry) {
+          const name = `main${ENTRY_SUFFIX}`;
+          if (!existsSync(name)) writeFileSync(name, "");
+          project = listFiles();
+          emit({ type: "files", ...project });
+          switchTo(name);
+          emit({ type: "entry", ...entryState() });
         }
         const base = String(b.name ?? "").toLowerCase().replace(/\.[^.]*$/, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "photo";
         let name = base;
         for (let i = 2; existsSync(photoJson(name)); i++) name = `${base}-${i}`;
         ensureDir(PHOTOS);
         writeFileSync(`${PHOTOS}/${name}.jpg`, Buffer.from(b.image.slice(23), "base64"));
-        writeFileSync(photoJson(name), JSON.stringify({ image: `${name}.jpg`, size, entry, dims: [] } satisfies Photo, null, 2) + "\n");
-        return json(res, { name });
+        writeFileSync(photoJson(name), JSON.stringify({ image: `${name}.jpg`, size, entry: entry!, dims: [] } satisfies Photo, null, 2) + "\n");
+        return json(res, { name, entry });
       }
       if (path === "/source/calls") {
         // A call's arguments as text, and with chain the methods called on it, for the app to show and edit.
@@ -714,11 +762,11 @@ export async function serve(o: {
         return json(res, { ok: true });
       }
       if (path === "/feedback") {
+        if (!root) return json(res, { error: "Open a project first" }, 409);
         const b = JSON.parse(await readBody(req));
         const photoName = typeof b.photo?.name === "string" ? b.photo.name : undefined;
         let photo = photoName ? readPhoto(photoName) : undefined;
         if (photoName && !photo) return json(res, { error: "That image is no longer in the project." }, 400);
-        if (!entry && !photo) return json(res, { error: "Open a file first" }, 409);
         const added = (Array.isArray(b.photos) ? b.photos : []).filter((name: unknown) => readPhoto(name)) as string[];
         const text = String(b.text ?? "").trim();
         // The person's changed dims, by image: saved before the turn so the agent reads them.

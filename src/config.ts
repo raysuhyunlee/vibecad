@@ -2,7 +2,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { CadError } from "./eval.ts";
 
 export const CONFIG_FILE = join(homedir(), ".vibecad", "config.json");
 
@@ -16,6 +15,8 @@ export interface Config {
   mouse?: Mouse;
   /** How a drag turns the view: "turntable" (default) or "trackball". */
   rotation?: Rotation;
+  /** True once the person finishes or skips the welcome onboarding. */
+  onboarded?: boolean;
 }
 
 export const MICE = ["vibecad", "catia"] as const;
@@ -29,9 +30,18 @@ const VALID: Record<keyof Config, [(v: unknown) => boolean, string]> = {
   effort: [(v) => typeof v === "string", "a string"],
   mouse: [(v) => MICE.includes(v as Mouse), MICE.map((m) => `"${m}"`).join(" or ")],
   rotation: [(v) => ROTATIONS.includes(v as Rotation), ROTATIONS.map((r) => `"${r}"`).join(" or ")],
+  onboarded: [(v) => typeof v === "boolean", "a boolean"],
 };
 
-const readFile = (): Record<string, unknown> => (existsSync(CONFIG_FILE) ? JSON.parse(readFileSync(CONFIG_FILE, "utf8")) : {});
+const readFile = (): Record<string, unknown> => {
+  if (!existsSync(CONFIG_FILE)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(CONFIG_FILE, "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+};
 function writeFile(file: Record<string, unknown>) {
   mkdirSync(dirname(CONFIG_FILE), { recursive: true });
   writeFileSync(CONFIG_FILE, JSON.stringify(file, null, 2) + "\n");
@@ -67,19 +77,44 @@ export function saveView(mouse: Mouse, rotation: Rotation) {
   writeFile({ ...file, ...(mouse !== "vibecad" && { mouse }), ...(rotation !== "turntable" && { rotation }) });
 }
 
-export function loadConfig(): Config {
+/** Saves whether the welcome onboarding has been finished or skipped; false drops the key. */
+export function saveOnboarded(done: boolean) {
+  const file = readFile();
+  delete file.onboarded;
+  writeFile({ ...file, ...(done && { onboarded: true }) });
+}
+
+export function loadConfigWithWarnings(): { config: Config; warnings: string[] } {
   const config: Config = {};
-  if (!existsSync(CONFIG_FILE)) return config;
+  const warnings: string[] = [];
+  if (!existsSync(CONFIG_FILE)) return { config, warnings };
   let file: Record<string, unknown>;
   try {
-    file = JSON.parse(readFileSync(CONFIG_FILE, "utf8"));
+    const parsed = JSON.parse(readFileSync(CONFIG_FILE, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      warnings.push(`${CONFIG_FILE} must be a JSON object (ignored)`);
+      return { config, warnings };
+    }
+    file = parsed as Record<string, unknown>;
   } catch (e) {
-    throw new CadError("BAD_CONFIG", `${CONFIG_FILE} is not valid JSON: ${e instanceof Error ? e.message : e}`);
+    warnings.push(`${CONFIG_FILE} is not valid JSON: ${e instanceof Error ? e.message : e} (ignored)`);
+    return { config, warnings };
   }
   for (const [key, value] of Object.entries(file)) {
     const rule = VALID[key as keyof Config];
-    if (!rule) throw new CadError("BAD_CONFIG", `Unknown setting "${key}" in ${CONFIG_FILE}`, undefined, `Settings: ${Object.keys(VALID).join(", ")}`);
-    if (!rule[0](value)) throw new CadError("BAD_CONFIG", `"${key}" in ${CONFIG_FILE} must be ${rule[1]}`);
+    if (!rule) {
+      warnings.push(`Unknown setting "${key}" in ${CONFIG_FILE} (ignored)`);
+      continue;
+    }
+    if (!rule[0](value)) {
+      warnings.push(`"${key}" in ${CONFIG_FILE} must be ${rule[1]} (ignored)`);
+      continue;
+    }
+    (config as Record<string, unknown>)[key] = value;
   }
-  return { ...config, ...file };
+  return { config, warnings };
+}
+
+export function loadConfig(): Config {
+  return loadConfigWithWarnings().config;
 }
