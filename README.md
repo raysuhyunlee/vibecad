@@ -79,3 +79,4 @@ test/      tests
 | `spec/surface-modeling.md` | Proposal, on hold: every operation on faces, solids judged when the faces close |
 | `docs/tutorial.md` | Modeling tutorial for agents: project layout, instances and factories |
 | `docs/guide-ko.md` | Install and usage guide for Korean users |
+| `docs/release-notes-guide.md` | Guide for editing GitHub release drafts and `release-notes.json` |
