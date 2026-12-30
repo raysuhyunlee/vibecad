@@ -3,6 +3,7 @@
 // A face: { type: "face", kind, area, tris: number[] (9 per triangle), plane?: { origin, normal }, axis?: { origin, dir, radius } }
 // An edge: { type: "edge", kind, length, points: Vector3[], circle?: { center, axis, x, y, radius, first, last } }
 import * as THREE from "three";
+import { t } from "./i18n.js";
 
 const V = () => new THREE.Vector3();
 const PARALLEL = 1e-6; // 1 - |cos| below this is parallel
@@ -16,34 +17,34 @@ const deg = (v) => `${fmt(THREE.MathUtils.radToDeg(v))}°`;
 export function measure(items) {
   if (items.length === 1) return single(items[0]);
   if (items.length === 2) return pair(items[0], items[1]);
-  if (items.every((i) => i.type === "edge")) return [{ label: "Total length", value: mm(items.reduce((s, i) => s + i.length, 0)) }];
-  if (items.every((i) => i.type === "face")) return [{ label: "Total area", value: `${fmt(items.reduce((s, i) => s + i.area, 0))} mm²` }];
+  if (items.every((i) => i.type === "edge")) return [{ label: t("measure.totalLength"), value: mm(items.reduce((s, i) => s + i.length, 0)) }];
+  if (items.every((i) => i.type === "face")) return [{ label: t("measure.totalArea"), value: `${fmt(items.reduce((s, i) => s + i.area, 0))} mm²` }];
   return [];
 }
 
 function single(i) {
   if (i.type === "face") {
-    const area = { label: "Area", value: `${fmt(i.area)} mm²` };
-    return i.axis?.radius ? [{ label: "Diameter", value: mm(2 * i.axis.radius) }, area] : [area];
+    const area = { label: t("measure.area"), value: `${fmt(i.area)} mm²` };
+    return i.axis?.radius ? [{ label: t("measure.diameter"), value: mm(2 * i.axis.radius) }, area] : [area];
   }
   if (i.circle) {
     return full(i.circle)
-      ? [{ label: "Diameter", value: mm(2 * i.circle.radius) }]
-      : [{ label: "Radius", value: mm(i.circle.radius) }, { label: "Length", value: mm(i.length) }];
+      ? [{ label: t("measure.diameter"), value: mm(2 * i.circle.radius) }]
+      : [{ label: t("measure.radius"), value: mm(i.circle.radius) }, { label: t("measure.length"), value: mm(i.length) }];
   }
-  return [{ label: "Length", value: mm(i.length) }];
+  return [{ label: t("measure.length"), value: mm(i.length) }];
 }
 
 function pair(a, b) {
   if (a.circle && b.circle) {
     const r = circleRange(a.circle, b.circle);
     return [
-      { label: "Center distance", value: mm(a.circle.center.distanceTo(b.circle.center)) },
-      { label: "Min distance", value: mm(r.min) },
-      { label: "Max distance", value: mm(r.max) },
+      { label: t("measure.centerDistance"), value: mm(a.circle.center.distanceTo(b.circle.center)) },
+      { label: t("measure.minDistance"), value: mm(r.min) },
+      { label: t("measure.maxDistance"), value: mm(r.max) },
     ];
   }
-  const rows = [{ label: "Min distance", value: mm(minDistance(a, b)) }];
+  const rows = [{ label: t("measure.minDistance"), value: mm(minDistance(a, b)) }];
   const la = lineOf(a), lb = lineOf(b), pa = a.plane, pb = b.plane;
   if (la && lb) rows.push(...between(la.dir, lb.dir, () => la.point.clone().sub(lb.point).cross(lb.dir).length()));
   else if (pa && pb) rows.push(...between(pa.normal, pb.normal, () => Math.abs(pb.origin.clone().sub(pa.origin).dot(pa.normal))));
@@ -51,11 +52,11 @@ function pair(a, b) {
     const l = la ?? lb, p = pa ?? pb;
     const c = Math.abs(l.dir.dot(p.normal));
     rows.push(c < PARALLEL
-      ? { label: "Distance", value: mm(Math.abs(l.point.clone().sub(p.origin).dot(p.normal))) }
-      : { label: "Angle", value: deg(Math.PI / 2 - Math.acos(Math.min(1, c))) });
+      ? { label: t("measure.distance"), value: mm(Math.abs(l.point.clone().sub(p.origin).dot(p.normal))) }
+      : { label: t("measure.angle"), value: deg(Math.PI / 2 - Math.acos(Math.min(1, c))) });
   } else if (a.axis?.radius && b.axis?.radius && a.kind === "cylinder" && b.kind === "cylinder") {
     if (1 - Math.abs(a.axis.dir.dot(b.axis.dir)) < PARALLEL) {
-      rows.push({ label: "Axis distance", value: mm(b.axis.origin.clone().sub(a.axis.origin).cross(a.axis.dir).length()) });
+      rows.push({ label: t("measure.axisDistance"), value: mm(b.axis.origin.clone().sub(a.axis.origin).cross(a.axis.dir).length()) });
     }
   }
   return rows;
@@ -63,7 +64,7 @@ function pair(a, b) {
 /** Distance when two directions are parallel, else the angle between them. */
 function between(d1, d2, distance) {
   const c = Math.abs(d1.dot(d2));
-  return 1 - c < PARALLEL ? [{ label: "Distance", value: mm(distance()) }] : [{ label: "Angle", value: deg(Math.acos(Math.min(1, c))) }];
+  return 1 - c < PARALLEL ? [{ label: t("measure.distance"), value: mm(distance()) }] : [{ label: t("measure.angle"), value: deg(Math.acos(Math.min(1, c))) }];
 }
 function lineOf(i) {
   if (i.type !== "edge" || i.kind !== "line") return null;

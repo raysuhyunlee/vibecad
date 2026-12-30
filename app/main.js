@@ -21,6 +21,33 @@ const VERSION = (() => {
   catch { return ""; }
 })();
 if (VERSION) app.setVersion(VERSION);
+
+// Load UI strings from the shared viewer/locales dictionaries.
+function readLocaleSetting() {
+  try {
+    const raw = JSON.parse(readFileSync(join(homedir(), ".vibecad", "config.json"), "utf8"));
+    return raw?.language === "en" || raw?.language === "ko" ? raw.language : "auto";
+  } catch {
+    return "auto";
+  }
+}
+function resolveLocale() {
+  const setting = readLocaleSetting();
+  if (setting === "en" || setting === "ko") return setting;
+  return String(app.getLocale?.() || "").toLowerCase().startsWith("ko") ? "ko" : "en";
+}
+function loadDict(locale) {
+  try { return JSON.parse(readFileSync(new URL(`../viewer/locales/${locale}.json`, import.meta.url), "utf8")); }
+  catch { return {}; }
+}
+const LOCALE_FALLBACK = loadDict("en");
+function t(key, vars) {
+  const locale = resolveLocale();
+  const dict = locale === "en" ? LOCALE_FALLBACK : loadDict(locale);
+  let out = dict[key] ?? LOCALE_FALLBACK[key] ?? key;
+  if (vars) for (const [k, v] of Object.entries(vars)) out = out.replaceAll(`{${k}}`, String(v));
+  return out;
+}
 // The window loads vibecad://app/, and every request goes to the server's socket, so no port can clash.
 const ORIGIN = "vibecad://app";
 protocol.registerSchemesAsPrivileged([
@@ -84,11 +111,11 @@ function start() {
       return;
     }
     announced = true;
-    if (!status.ok) return fail(status.error?.message ?? "The app could not start.");
+    if (!status.ok) return fail(status.error?.message ?? t("app.couldNotStart"));
     open();
   });
-  server.on("error", (e) => fail(`The vibecad server could not start: ${e.message}`));
-  server.on("exit", (code) => fail(`The vibecad server stopped (exit ${code}).`));
+  server.on("error", (e) => fail(t("app.serverCouldNotStart", { message: e.message })));
+  server.on("exit", (code) => fail(t("app.serverStopped", { code })));
 }
 
 /** Passes one window request to the server's socket, streaming the answer so server-sent events flow. */
@@ -96,7 +123,7 @@ async function forward(req) {
   const url = new URL(req.url);
   // The folder dialog is the app's own, on its window.
   if (req.method === "POST" && url.pathname === "/project/pick") {
-    const r = await dialog.showOpenDialog(win, { title: "Open project", properties: ["openDirectory", "createDirectory"] });
+    const r = await dialog.showOpenDialog(win, { title: t("app.openProject"), properties: ["openDirectory", "createDirectory"] });
     return Response.json({ path: r.canceled ? null : r.filePaths[0] ?? null });
   }
   const body = req.method === "GET" || req.method === "HEAD" ? undefined : Buffer.from(await req.arrayBuffer());
@@ -135,17 +162,17 @@ function open() {
     reveal();
   });
   win.webContents.on("did-fail-load", (_event, code, description, _url, isMainFrame) => {
-    if (isMainFrame && code !== -3) fail(`The app could not load: ${description}`);
+    if (isMainFrame && code !== -3) fail(t("app.couldNotLoad", { message: description }));
   });
   win.webContents.on("render-process-gone", (_event, details) => {
-    if (details.reason !== "clean-exit") fail("The app window stopped unexpectedly. Please reopen Vibecad.");
+    if (details.reason !== "clean-exit") fail(t("app.rendererStopped"));
   });
   // Links leave the app for the person's browser.
   win.webContents.setWindowOpenHandler(({ url }) => {
     shell.openExternal(url);
     return { action: "deny" };
   });
-  win.loadURL(`${ORIGIN}/`).catch((e) => fail(`The app could not load: ${e.message}`));
+  win.loadURL(`${ORIGIN}/`).catch((e) => fail(t("app.couldNotLoad", { message: e.message })));
 }
 
 function showSplash() {
@@ -160,12 +187,12 @@ function showSplash() {
   });
   splash.once("ready-to-show", async () => {
     splash.show();
-    startupTimer = setTimeout(() => fail("Vibecad could not finish starting. Please reopen the app."), 30000);
+    startupTimer = setTimeout(() => fail(t("app.startupTimeout")), 30000);
     await shellPath();
     if (!quitting) start();
   });
   splash.loadFile(fileURLToPath(new URL("./splash.html", import.meta.url)), { query: { version: VERSION } })
-    .catch((e) => fail(`The startup screen could not load: ${e.message}`));
+    .catch((e) => fail(t("app.splashCouldNotLoad", { message: e.message })));
 }
 
 // How often a running app looks for a newer release.
@@ -203,13 +230,37 @@ function releaseNotes(info) {
   return typeof notes === "string" ? notes : "";
 }
 
+// Fetch locale-specific release notes from the release's release-notes.json asset when available.
+const RELEASE_REPO = (() => {
+  try {
+    const pub = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).build?.publish;
+    return pub?.owner && pub?.repo ? `${pub.owner}/${pub.repo}` : "raysuhyunlee/vibecad";
+  } catch {
+    return "raysuhyunlee/vibecad";
+  }
+})();
+async function localizedReleaseNotes(version, locale) {
+  if (!version || !locale || locale === "en") return null;
+  const tag = version.startsWith("v") ? version : `v${version}`;
+  const url = `https://github.com/${RELEASE_REPO}/releases/download/${tag}/release-notes.json`;
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const note = data && typeof data === "object" ? data[locale] : null;
+    return typeof note === "string" && note.trim() ? note : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Asks whether to install the new version, then downloads and installs it with progress. */
 function offerUpdate(info, { manual = false } = {}) {
   if (quitting || (!manual && info.version === dismissedVersion)) return;
   if (updateWindow) return updateWindow.focus();
   const parent = win && !win.isDestroyed() ? win : undefined;
   const w = new BrowserWindow({
-    parent, modal: !!parent, width: UPDATE_WIDTH, height: 240, title: "Vibecad Update", icon: ICON,
+    parent, modal: !!parent, width: UPDATE_WIDTH, height: 240, title: t("update.windowTitle"), icon: ICON,
     resizable: false, minimizable: false, maximizable: false, fullscreenable: false, show: false,
     backgroundColor: nativeTheme.shouldUseDarkColors ? "#212327" : "#ffffff",
     webPreferences: { preload: UPDATE_PRELOAD },
@@ -217,7 +268,12 @@ function offerUpdate(info, { manual = false } = {}) {
   updateWindow = w;
   let token;
   const { ipc } = w.webContents;
-  ipc.handle("update-info", () => ({ version: info.version, notes: releaseNotes(info) }));
+  ipc.handle("update-info", async () => {
+    const locale = resolveLocale();
+    const dict = locale === "en" ? LOCALE_FALLBACK : loadDict(locale);
+    const localizedNotes = await localizedReleaseNotes(info.version, locale);
+    return { version: info.version, notes: releaseNotes(info), localizedNotes, locale, strings: { ...LOCALE_FALLBACK, ...dict } };
+  });
   ipc.on("update-resize", (_event, height) => {
     const h = Math.min(UPDATE_MAX_HEIGHT, Math.max(160, Math.round(Number(height) || 0)));
     w.setContentSize(UPDATE_WIDTH, h);
@@ -233,7 +289,7 @@ function offerUpdate(info, { manual = false } = {}) {
     } catch (e) {
       const cancelled = token.cancelled;
       token = undefined;
-      if (!cancelled) sendUpdateState({ phase: "error", message: `Could not download the update. Check your internet connection and try again. (${e.message})` });
+      if (!cancelled) sendUpdateState({ phase: "error", message: t("app.updateDownloadFailed", { message: e.message }) });
       return;
     }
     if (w.isDestroyed()) return;
@@ -266,23 +322,23 @@ async function checkForUpdates() {
   if (!updateMenuItem.enabled) return;
   if (updateWindow) return updateWindow.focus();
   updateMenuItem.enabled = false;
-  updateMenuItem.label = "Checking for Updates...";
+  updateMenuItem.label = t("app.checkingForUpdates");
   try {
     if (!app.isPackaged) {
-      await dialog.showMessageBox(win, { type: "info", message: "Updates are available in the installed app.", detail: "This is a development build of Vibecad." });
+      await dialog.showMessageBox(win, { type: "info", message: t("app.updatesInInstalledApp"), detail: t("app.devBuildDetail") });
     } else {
       const result = await setupUpdater().checkForUpdates();
-      if (!result) throw new Error("The update service did not respond.");
+      if (!result) throw new Error(t("app.updateNoResponse"));
       if (result.isUpdateAvailable) {
         offerUpdate(result.updateInfo, { manual: true });
       } else {
-        await dialog.showMessageBox(win, { type: "info", message: "You're up to date", detail: `Vibecad ${app.getVersion()} is the latest version.` });
+        await dialog.showMessageBox(win, { type: "info", message: t("app.upToDate"), detail: t("app.latestVersion", { version: app.getVersion() }) });
       }
     }
   } catch (e) {
-    if (!quitting) await dialog.showMessageBox(win, { type: "error", message: "Could not update Vibecad", detail: `Check your internet connection and try again.\n\n${e.message}` });
+    if (!quitting) await dialog.showMessageBox(win, { type: "error", message: t("app.updateFailed"), detail: t("app.updateFailedDetail", { message: e.message }) });
   } finally {
-    updateMenuItem.label = "Check for Updates...";
+    updateMenuItem.label = t("app.checkForUpdates");
     updateMenuItem.enabled = true;
   }
 }
@@ -299,13 +355,13 @@ function createMenu() {
   ]);
   const settingsItem = new MenuItem({
     id: "settings",
-    label: "Settings...",
+    label: t("app.settingsMenu"),
     accelerator: "CmdOrCtrl+,",
     click: () => {
       if (win && !win.isDestroyed()) win.webContents.send("open-settings");
     },
   });
-  updateMenuItem = new MenuItem({ id: "check-for-updates", label: "Check for Updates...", click: checkForUpdates });
+  updateMenuItem = new MenuItem({ id: "check-for-updates", label: t("app.checkForUpdates"), click: checkForUpdates });
   const settingsTarget = mac ? menu.items[0] : menu.items.find((item) => item.role === "fileMenu");
   settingsTarget.submenu.insert(mac ? 1 : 0, settingsItem);
   const updateTarget = mac ? menu.items[0] : menu.items.find((item) => item.role === "help");
@@ -349,7 +405,7 @@ else {
       const file = app.isPackaged ? installCli({ home: homedir(), ...opts }) : writeLauncher({ bin: join(app.getPath("userData"), "bin"), ...opts });
       launcherBin = dirname(file);
     } catch (e) {
-      fail(`Vibecad could not write its vibecad command, which the agent uses to build: ${e.message}`);
+      fail(t("app.launcherFailed", { message: e.message }));
     }
   });
 }

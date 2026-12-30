@@ -7,6 +7,7 @@ import { measure } from "./measure.js";
 import { ARROW, layoutDims } from "./dims.js";
 import { sampleSurface } from "./nurbs.js";
 import { chain, cutMesh, insideCut, kindOf } from "./section.js";
+import { applyI18n, initI18n, t } from "./i18n.js";
 
 const $ = (id) => document.getElementById(id);
 const stage = $("stage"), viewport = $("viewport"), ink = $("ink"), input = $("input");
@@ -1528,7 +1529,7 @@ function renderSectionBar() {
   range.step = String((hi - lo) / 1000 || 0.01);
   range.value = String(offset);
   if (document.activeElement !== $("section-at")) $("section-at").value = String(Number(offset.toFixed(2)));
-  $("section-name").textContent = sectionArmed ? "Click a flat face" : PLANES[section.name] ? "" : section.name;
+  $("section-name").textContent = sectionArmed ? t("stage.sectionClickFace") : PLANES[section.name] ? "" : section.name;
 }
 $("section").onclick = toggleSection;
 for (const b of $("section-bar").querySelectorAll("[data-plane]")) {
@@ -1582,22 +1583,25 @@ function setSettingsTab(tab) {
   }
   $("settings-view").hidden = tab !== "view";
   $("settings-agent").hidden = tab !== "agent";
+  $("settings-general").hidden = tab !== "general";
   settingsError("");
 }
-const MOUSE_HINTS = {
-  vibecad: [
-    { buttons: "L", action: "Orbit", input: "Left drag" },
-    { buttons: "R", action: "Pan", input: "Right / Shift drag" },
-    { buttons: "M", action: "Zoom", input: "Middle drag", glyph: "zoom" },
-    { buttons: "C", action: "Center", input: "Middle click" },
-  ],
-  catia: [
-    { buttons: "MR", action: "Orbit", input: "Middle + Right drag" },
-    { buttons: "M", action: "Pan", input: "Middle drag", glyph: "pan" },
-    { buttons: "W", action: "Zoom", input: "Scroll / Pinch", glyph: "zoom" },
-    { buttons: "C", action: "Center", input: "Middle click" },
-  ],
-};
+let languageSetting = "auto";
+function mouseHints(mode) {
+  return mode === "catia"
+    ? [
+        { buttons: "MR", action: t("settings.orbit"), input: t("settings.middleRightDrag") },
+        { buttons: "M", action: t("settings.pan"), input: t("settings.middleDrag"), glyph: "pan" },
+        { buttons: "W", action: t("settings.zoom"), input: t("settings.scrollPinch"), glyph: "zoom" },
+        { buttons: "C", action: t("settings.center"), input: t("settings.middleClick") },
+      ]
+    : [
+        { buttons: "L", action: t("settings.orbit"), input: t("settings.leftDrag") },
+        { buttons: "R", action: t("settings.pan"), input: t("settings.rightShiftDrag") },
+        { buttons: "M", action: t("settings.zoom"), input: t("settings.middleDrag"), glyph: "zoom" },
+        { buttons: "C", action: t("settings.center"), input: t("settings.middleClick") },
+      ];
+}
 function mouseIcon(buttons, glyph) {
   const hasL = buttons.includes("L");
   const hasR = buttons.includes("R");
@@ -1623,9 +1627,9 @@ function mouseIcon(buttons, glyph) {
 }
 function renderMouseHint(el = $("settings-mouse-hint")) {
   const note = viewControls.mouse === "catia"
-    ? '<div class="hint-note">Mouse recommended (may not work well on a trackpad).</div>'
+    ? `<div class="hint-note">${t("settings.catiaNote")}</div>`
     : "";
-  el.innerHTML = MOUSE_HINTS[viewControls.mouse].map((h) => `
+  el.innerHTML = mouseHints(viewControls.mouse).map((h) => `
     <div class="hint-item">
       ${mouseIcon(h.buttons, h.glyph)}
       <div class="hint-text"><strong>${h.action}</strong><span>${h.input}</span></div>
@@ -1642,7 +1646,7 @@ function renderRotationHint(el = $("settings-rotation-hint")) {
         <circle cx="22" cy="24" r="2.2" fill="#e03131" stroke="none"/>
       </svg>
       <div class="hint-facts">
-        <div class="hint-fact"><strong>Orbits horizontally</strong></div>
+        <div class="hint-fact"><strong>${t("settings.turntableFact")}</strong></div>
       </div>`;
   } else {
     el.innerHTML = `
@@ -1653,7 +1657,7 @@ function renderRotationHint(el = $("settings-rotation-hint")) {
         <circle cx="22" cy="22" r="2.2" fill="#e03131" stroke="none"/>
       </svg>
       <div class="hint-facts">
-        <div class="hint-fact"><strong>Free 3D orbit</strong></div>
+        <div class="hint-fact"><strong>${t("settings.trackballFact")}</strong></div>
       </div>`;
   }
 }
@@ -1665,14 +1669,14 @@ function renderSettings() {
   renderRotationHint();
   const agentSel = $("settings-agent-pick");
   agentSel.replaceChildren(...agents.map((a) => {
-    const opt = new Option(a.installed ? a.name : `${a.name} (Not installed)`, a.id, false, a.id === agentId);
+    const opt = new Option(a.installed ? a.name : t("common.installedWith", { name: a.name }), a.id, false, a.id === agentId);
     opt.disabled = !a.installed;
     return opt;
   }));
   agentSel.disabled = !agents.some((a) => a.installed);
 
   const modelSel = $("settings-model-pick");
-  const modelDefault = modelState.defaultModel ? `Default (${nameOf(modelState.defaultModel)})` : "Default";
+  const modelDefault = modelState.defaultModel ? t("common.defaultWith", { value: nameOf(modelState.defaultModel) }) : t("common.default");
   modelSel.replaceChildren(
     new Option(modelDefault, "", false, !modelState.model),
     ...modelState.models.map((m) => new Option(m.name, m.id, false, m.id === modelState.model)),
@@ -1682,12 +1686,13 @@ function renderSettings() {
   const effortSel = $("settings-effort-pick");
   const levels = efforts();
   const effortDefault = modelState.defaultEffort ?? current().entry?.defaultEffort;
-  const effortDefaultLabel = effortDefault ? `Default (${titleCase(effortDefault)})` : "Default";
+  const effortDefaultLabel = effortDefault ? t("common.defaultWith", { value: titleCase(effortDefault) }) : t("common.default");
   effortSel.replaceChildren(
     new Option(effortDefaultLabel, "", false, !modelState.effort),
     ...levels.map((l) => new Option(titleCase(l), l, false, l === modelState.effort)),
   );
   effortSel.disabled = modelSel.disabled || levels.length === 0;
+  $("settings-language-pick").value = languageSetting;
 }
 function openSettings() {
   settingsError("");
@@ -1728,6 +1733,29 @@ $("settings-effort-pick").onchange = (e) => {
   settingsError("");
   pickModel(modelState.model, e.target.value || null);
 };
+$("settings-language-pick").onchange = async (e) => {
+  settingsError("");
+  const next = e.target.value;
+  const res = await post("/language", { language: next });
+  if (!res.ok) {
+    settingsError((await res.json()).error);
+    renderSettings();
+    return;
+  }
+  languageSetting = next;
+  await applyLocale();
+};
+async function applyLocale() {
+  await initI18n(languageSetting);
+  applyI18n(document);
+  renderEmpty();
+  renderSettings();
+  if ($("onboarding").open) renderOnboarding();
+  renderAgent();
+  renderModel();
+  updateSend();
+  renderMeasure();
+}
 
 // --- Onboarding & inline hints ----------------------------------------------
 let onboarded = true;
@@ -1762,7 +1790,7 @@ function renderOnboardingAgents() {
           const res = await post("/agent", { id: a.id });
           if (!res.ok) onboardingError((await res.json()).error);
         } catch {
-          onboardingError("Could not switch agent because the server did not respond. Restart Vibecad and try again.");
+          onboardingError(t("onboarding.errSwitchAgent"));
         }
       };
     }
@@ -1779,7 +1807,7 @@ function renderOnboardingAgents() {
     const name = document.createElement("strong");
     name.textContent = a.name;
     const sub = document.createElement("span");
-    sub.textContent = a.installed ? "Installed" : "Not installed";
+    sub.textContent = a.installed ? t("common.installed") : t("common.notInstalled");
     meta.append(name, sub);
 
     top.append(icon, meta);
@@ -1794,8 +1822,8 @@ function renderOnboardingAgents() {
       const copy = document.createElement("button");
       copy.type = "button";
       copy.className = "icon";
-      copy.setAttribute("aria-label", `Copy ${a.name} install command`);
-      copy.title = "Copy command";
+      copy.setAttribute("aria-label", t("onboarding.copyInstallCommand", { name: a.name }));
+      copy.title = t("onboarding.copyCommand");
       copy.innerHTML = '<svg><use href="#i-copy"/></svg>';
       copy.onclick = async () => {
         try {
@@ -1807,7 +1835,7 @@ function renderOnboardingAgents() {
             copy.innerHTML = '<svg><use href="#i-copy"/></svg>';
           }, 1400);
         } catch {
-          onboardingError("Could not copy to clipboard. Select the command and copy it manually.");
+          onboardingError(t("onboarding.errCopy"));
         }
       };
       cmd.append(code, copy);
@@ -1842,14 +1870,14 @@ async function pickOnboardingView(patch) {
     const res = await post("/view", next);
     if (!res.ok) onboardingError((await res.json()).error);
   } catch {
-    onboardingError("Could not save view controls because the server did not respond. Restart Vibecad and try again.");
+    onboardingError(t("onboarding.errSaveView"));
   }
 }
 function renderOnboardingView() {
   const grid = $("onboarding-view-presets");
   const presets = [
-    { id: "vibecad", title: "Vibecad", mouse: "vibecad", rotation: "turntable", orbitTitle: "Turntable", orbitSub: "Z-up horizontal" },
-    { id: "catia", title: "CATIA", mouse: "catia", rotation: "trackball", orbitTitle: "Trackball", orbitSub: "Free 3D roll", note: "Mouse recommended" },
+    { id: "vibecad", title: "Vibecad", mouse: "vibecad", rotation: "turntable", orbitTitle: t("settings.turntable"), orbitSub: t("onboarding.turntableSub") },
+    { id: "catia", title: "CATIA", mouse: "catia", rotation: "trackball", orbitTitle: t("settings.trackball"), orbitSub: t("onboarding.trackballSub"), note: t("onboarding.mouseRecommended") },
   ];
   grid.replaceChildren(...presets.map((p) => {
     const selected = viewControls.mouse === p.mouse && viewControls.rotation === p.rotation;
@@ -1868,7 +1896,7 @@ function renderOnboardingView() {
 
     const hints = document.createElement("div");
     hints.className = "onb-mouse-list";
-    hints.innerHTML = MOUSE_HINTS[p.mouse].slice(0, 3).map((h) => `
+    hints.innerHTML = mouseHints(p.mouse).slice(0, 3).map((h) => `
       <div class="onb-mouse-row">
         ${mouseIcon(h.buttons, h.glyph)}
         <strong>${h.action}</strong>
@@ -1900,7 +1928,7 @@ function renderOnboardingView() {
 function renderOnboarding() {
   onboardingError("");
   const steps = $("onboarding-steps");
-  steps.setAttribute("aria-label", `Step ${onboardingStep + 1} of 4`);
+  steps.setAttribute("aria-label", t("onboarding.stepOf", { step: onboardingStep + 1, total: 4 }));
   for (const ind of steps.querySelectorAll(".onb-ind")) {
     const s = Number(ind.dataset.step);
     if (s === onboardingStep) ind.setAttribute("aria-current", "step");
@@ -1952,7 +1980,7 @@ $("onboarding-agents-check").onclick = async () => {
     const d = await res.json();
     if (!res.ok) return onboardingError(d.error);
   } catch {
-    onboardingError("Agent check failed because the server did not respond. Restart Vibecad and try again.");
+    onboardingError(t("onboarding.errCheckAgents"));
   } finally {
     b.classList.remove("spinning");
     b.disabled = false;
@@ -1973,7 +2001,7 @@ $("onboarding-sample").onclick = async () => {
     }
     await finishOnboarding();
   } catch {
-    onboardingError("Could not open the sample project because the server did not respond. Restart Vibecad or open a folder instead.");
+    onboardingError(t("onboarding.errOpenSample"));
   } finally {
     tail.classList.remove("spinning");
     tail.innerHTML = '<svg><use href="#i-arrow-right"/></svg>';
@@ -2484,7 +2512,7 @@ function assemblyRow() {
     }
     b.setAttribute("aria-pressed", String(on));
   });
-  b.title = "Play the assembly sequence";
+  b.title = t("tree.playSequence");
   b.setAttribute("aria-pressed", String(!!playing?.assembly));
   b.insertAdjacentHTML("afterbegin", '<svg aria-hidden="true" class="off"><use href="#i-play"/></svg><svg aria-hidden="true" class="on"><use href="#i-pause"/></svg>');
   const el = document.createElement("div");
@@ -2678,7 +2706,7 @@ function sketchRows(path, owner, depth, at) {
       contextAt = at === undefined ? null : { path, id: at };
       togglePeek(id, s.src);
     });
-    b.title = "Sketch: double-click to edit";
+    b.title = t("tree.sketchDoubleClick");
     b.ondblclick = () => openProfileEditor(path, owner, s);
     kindIcon(b, "i-sketch", "Sketch");
     b.insertAdjacentHTML("afterbegin", '<span class="twisty"></span>');
@@ -3028,7 +3056,7 @@ function withEye(el, key, label) {
   eye.className = "icon eye";
   eye.setAttribute("aria-pressed", String(off));
   eye.setAttribute("aria-label", `${off ? "Show" : "Hide"} ${label}`);
-  eye.title = off ? "Show" : "Hide";
+  eye.title = off ? t("common.show") : t("common.hide");
   eye.innerHTML = '<svg class="off"><use href="#i-eye"/></svg><svg class="on"><use href="#i-eye-off"/></svg>';
   eye.onclick = () => {
     if (off) hiddenKeys.delete(key);
@@ -3204,7 +3232,7 @@ function renderEmpty() {
   const blankProject = !!opened.root && !opened.entry && opened.files.length === 0 && view === "model";
   const blankFile = !!opened.tabs.find((t) => t.file === opened.entry)?.empty && view === "model";
   const blank = blankProject || blankFile;
-  const text = !opened.root || blank ? "" : !opened.entry ? "Create or select a file" : buildPending || drawing ? "Building..." : "";
+  const text = !opened.root || blank ? "" : !opened.entry ? t("files.createOrSelect") : buildPending || drawing ? t("stage.building") : "";
   $("open-first").hidden = !!opened.root;
   $("empty-file").hidden = !blank;
   $("empty-label").textContent = text;
@@ -3510,7 +3538,7 @@ function setView(v) {
   renderGallery();
 }
 async function deletePhoto(name) {
-  if (!confirm(`Delete ${name} and its dimensions from the project?`)) return;
+  if (!confirm(t("stage.deletePhotoConfirm", { name }))) return;
   const res = await post("/photo/delete", { name });
   if (!res.ok) return showBanner({ message: (await res.json()).error });
   photoList = photoList.filter((p) => p.name !== name);
@@ -3625,8 +3653,8 @@ function dimLabel(d) {
   const remove = document.createElement("button");
   remove.type = "button";
   remove.className = "icon";
-  remove.title = "Remove dimension";
-  remove.setAttribute("aria-label", "Remove dimension");
+  remove.title = t("stage.removeDimension");
+  remove.setAttribute("aria-label", t("stage.removeDimension"));
   remove.innerHTML = '<svg><use href="#i-x"/></svg>';
   remove.onclick = () => {
     photo.doc.dims = photo.doc.dims.filter((x) => x !== d);
@@ -3911,7 +3939,7 @@ function renderAgent() {
   btn.hidden = !found.length;
   $("agent-name").textContent = current?.name ?? "";
   btn.setAttribute("aria-label", `Agent: ${current?.name ?? ""}`);
-  btn.title = running ? "Stop the agent to switch" : "Switch agent";
+  btn.title = running ? t("chat.stopToSwitchAgent") : t("chat.switchAgent");
   btn.disabled = running;
   $("no-agent").hidden = !!found.length;
   $("no-agent-list").replaceChildren(...agents.map((a) => {
@@ -4174,7 +4202,7 @@ function updateSend() {
   const send = $("send");
   const images = addedHere().length;
   const stop = running && !input.value.trim() && !images;
-  const label = stop ? "Stop agent" : images ? `Model from ${images === 1 ? "this image" : `these ${images} images`}` : "Send";
+  const label = stop ? t("chat.stopAgent") : images ? (images === 1 ? t("chat.modelFromOneImage") : t("chat.modelFromImages", { count: images })) : t("chat.send");
   send.className = `icon ${stop ? "danger" : "primary"}`;
   send.setAttribute("aria-label", label);
   send.title = label;
@@ -4290,7 +4318,7 @@ function setMic(state) {
   const on = state === "listening";
   mic.className = `icon${on ? " danger" : ""}`;
   mic.querySelector("use").setAttribute("href", on ? "#i-stop" : "#i-mic");
-  mic.setAttribute("aria-label", on ? "Stop talking and send" : "Talk (hold Space)");
+  mic.setAttribute("aria-label", on ? t("chat.stopTalking") : t("chat.talk"));
   mic.title = mic.getAttribute("aria-label");
   $("composer").classList.toggle("listening", on);
   $("composer").classList.toggle("transcribing", state === "transcribing");
@@ -4441,7 +4469,7 @@ function showBanner(error) {
   const close = document.createElement("button");
   close.type = "button";
   close.className = "icon";
-  close.ariaLabel = close.title = "Close";
+  close.ariaLabel = close.title = t("common.close");
   close.innerHTML = '<svg><use href="#i-x"/></svg>';
   close.onclick = () => { bannerClosed = text + where; b.hidden = true; };
   b.replaceChildren(body, close);
@@ -4466,10 +4494,21 @@ events.onmessage = (ev) => {
     } else if (!desktopReady && !onboarded) {
       openOnboarding(0);
     }
-    if (!configWarningShown && e.configWarnings?.length) {
-      configWarningShown = true;
-      showBanner({ message: `Some settings in config.json were ignored: ${e.configWarnings.join("; ")}. Fix or remove them to silence this warning.` });
-    }
+    languageSetting = e.language ?? "auto";
+    void initI18n(languageSetting).then(() => {
+      applyI18n(document);
+      renderEmpty();
+      renderSettings();
+      if ($("onboarding").open) renderOnboarding();
+      renderAgent();
+      renderModel();
+      updateSend();
+      renderMeasure();
+      if (!configWarningShown && e.configWarnings?.length) {
+        configWarningShown = true;
+        showBanner({ message: t("banner.configIgnored", { warnings: e.configWarnings.join("; ") }) });
+      }
+    });
     if (!desktopReady) {
       desktopReady = true;
       requestAnimationFrame(() => window.vibecadDesktop?.ready());

@@ -6,7 +6,7 @@ import { constants as osConstants, homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AGENT_INFO, AGENTS, AgentRunner, type Catalog, chatMessages, cliCommand, installedAgents, INTRO, missingAgent, reloadPath } from "./agent.ts";
-import { MICE, ROTATIONS, saveAgent, saveModel, saveOnboarded, saveView, type Mouse, type Rotation } from "./config.ts";
+import { LANGUAGES, MICE, ROTATIONS, saveAgent, saveLanguage, saveModel, saveOnboarded, saveView, type Language, type Mouse, type Rotation } from "./config.ts";
 import type { FaceInfo, Model } from "./eval.ts";
 import { buildDir, ensureDir, isFresh } from "./fs.ts";
 import { STEP_FILE } from "./lang.ts";
@@ -184,11 +184,13 @@ export async function serve(o: {
   effort?: string;
   mouse?: Mouse;
   rotation?: Rotation;
+  language?: Language;
   onboarded?: boolean;
   warnings?: string[];
   print: (v: unknown) => void;
 }) {
   let viewSettings = { mouse: o.mouse ?? "vibecad", rotation: o.rotation ?? "turntable" };
+  let language: Language = o.language ?? "auto";
   let onboarded = !!o.onboarded;
   const configWarnings = o.warnings ?? [];
   // The picker in the chat replaces the runner. A model name belongs to one agent, so a switch drops it, as in the settings.
@@ -244,6 +246,7 @@ export async function serve(o: {
     log, running: agent.running, queued: queue.length, agent: agent.kind, agents: agents(),
     model: agent.model ?? null, effort: agent.effort ?? null, models: catalog.models, defaultModel: catalog.defaultModel ?? null, defaultEffort: catalog.defaultEffort ?? null,
     ...viewSettings,
+    language,
     onboarded,
     configWarnings,
   });
@@ -891,6 +894,14 @@ export async function serve(o: {
         if (!MICE.includes(b.mouse) || !ROTATIONS.includes(b.rotation)) return json(res, { error: "Unknown mouse or rotation." }, 400);
         viewSettings = { mouse: b.mouse, rotation: b.rotation };
         saveView(b.mouse, b.rotation);
+        return json(res, { ok: true });
+      }
+      if (path === "/language") {
+        const b = JSON.parse(await readBody(req));
+        if (!LANGUAGES.includes(b.language)) return json(res, { error: "Unknown language." }, 400);
+        language = b.language;
+        saveLanguage(b.language);
+        emit(hello());
         return json(res, { ok: true });
       }
       if (path === "/show") {

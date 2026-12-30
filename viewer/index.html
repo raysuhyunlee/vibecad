@@ -79,15 +79,15 @@
   </svg>
 
   <div id="app">
-    <aside id="design" aria-label="Design">
-      <section id="files" aria-label="Project files" hidden>
+    <aside id="design" aria-label="Design" data-i18n-aria-label="aria.design">
+      <section id="files" aria-label="Project files" data-i18n-aria-label="aria.projectFiles" hidden>
         <header>
           <span id="project-name" class="name"></span>
-          <button id="new-file" class="icon" aria-label="New file" title="New file"><svg><use href="#i-plus"/></svg></button>
-          <button id="open-project" class="icon" aria-label="Open project" title="Open project"><svg><use href="#i-folder"/></svg></button>
+          <button id="new-file" class="icon" aria-label="New file" title="New file" data-i18n-aria-label="files.newFile" data-i18n-title="files.newFile"><svg><use href="#i-plus"/></svg></button>
+          <button id="open-project" class="icon" aria-label="Open project" title="Open project" data-i18n-aria-label="files.openProject" data-i18n-title="files.openProject"><svg><use href="#i-folder"/></svg></button>
         </header>
         <form id="new-file-form" hidden>
-          <input id="new-file-name" placeholder="name or folder/name" aria-label="New file name" spellcheck="false" autocomplete="off">
+          <input id="new-file-name" placeholder="name or folder/name" aria-label="New file name" data-i18n-placeholder="files.newFilePlaceholder" data-i18n-aria-label="aria.newFileName" spellcheck="false" autocomplete="off">
           <div id="new-file-error" role="alert" hidden></div>
         </form>
         <div id="tree"></div>
@@ -98,15 +98,15 @@
     </aside>
 
     <div id="center">
-    <div id="tabs" role="tablist" aria-label="Open files" hidden></div>
+    <div id="tabs" role="tablist" aria-label="Open files" data-i18n-aria-label="aria.openFiles" hidden></div>
     <main id="stage">
       <div id="viewport"></div>
       <canvas id="ink"></canvas>
       <div id="pins"></div>
-      <nav id="parts" aria-label="Model tree" hidden></nav>
-      <section id="gallery" aria-label="Reference images" hidden>
+      <nav id="parts" aria-label="Model tree" data-i18n-aria-label="aria.modelTree" hidden></nav>
+      <section id="gallery" aria-label="Reference images" data-i18n-aria-label="aria.referenceImages" hidden>
         <div id="strip">
-          <button id="all-photos" type="button" class="icon" aria-label="All images" title="All images"><svg><use href="#i-grid"/></svg></button>
+          <button id="all-photos" type="button" class="icon" aria-label="All images" title="All images" data-i18n-aria-label="stage.allImages" data-i18n-title="stage.allImages"><svg><use href="#i-grid"/></svg></button>
           <div id="strip-list"></div>
         </div>
         <div id="grid"></div>
@@ -118,74 +118,74 @@
       </section>
       <input id="photo-file" type="file" accept="image/*" multiple hidden>
       <div id="photo-bar" hidden>
-        <div class="segmented" role="group" aria-label="View">
-          <button id="show-model" type="button" aria-pressed="true" title="Model (I)">Model</button>
-          <button id="show-images" type="button" aria-pressed="false" title="Images (I)">Images</button>
+        <div class="segmented" role="group" aria-label="View" data-i18n-aria-label="aria.view">
+          <button id="show-model" type="button" aria-pressed="true" title="Model (I)" data-i18n="stage.model" data-i18n-title="stage.modelTitle">Model</button>
+          <button id="show-images" type="button" aria-pressed="false" title="Images (I)" data-i18n="stage.images" data-i18n-title="stage.imagesTitle">Images</button>
         </div>
-        <button id="photo-send" type="button" class="button primary" hidden>Update model</button>
+        <button id="photo-send" type="button" class="button primary" data-i18n="stage.updateModel" hidden>Update model</button>
       </div>
       <div id="tip" hidden></div>
-      <section id="profile-edit" class="calls-panel" aria-label="Profile editor" hidden>
+      <section id="profile-edit" class="calls-panel" aria-label="Profile editor" data-i18n-aria-label="aria.profileEditor" hidden>
         <header>
           <span class="name" id="profile-edit-title"></span>
-          <button id="profile-edit-close" type="button" class="icon" aria-label="Close" title="Close (Esc)"><svg><use href="#i-x"/></svg></button>
+          <button id="profile-edit-close" type="button" class="icon" aria-label="Close" title="Close (Esc)" data-i18n-aria-label="common.close" data-i18n-title="common.closeEsc"><svg><use href="#i-x"/></svg></button>
         </header>
         <div id="profile-edit-body" class="calls"></div>
         <footer>
           <div id="profile-edit-error" class="calls-error" role="alert" hidden></div>
-          <button id="profile-edit-apply" type="button" class="button primary">Apply</button>
+          <button id="profile-edit-apply" type="button" class="button primary" data-i18n="common.apply">Apply</button>
         </footer>
       </section>
       <div id="banner" role="alert" hidden></div>
       <div id="empty">
-        <button id="open-first" class="button primary"><svg><use href="#i-folder"/></svg>Open project</button>
+        <button id="open-first" class="button primary"><svg><use href="#i-folder"/></svg><span data-i18n="files.openProject">Open project</span></button>
         <div id="empty-file" hidden>
-          <span>Add a photo or sketch, or type a prompt in the chat.</span>
-          <button id="empty-photo" class="button primary"><svg><use href="#i-plus"/></svg>Add photo or sketch</button>
-          <div id="empty-prompts" aria-label="Example prompts">
-            <button type="button" class="prompt-chip" data-prompt="Make an SG90 servo bracket with 4 M3 mounting holes.">SG90 servo bracket</button>
-            <button type="button" class="prompt-chip" data-prompt="Make a 60x40x5 mm mounting plate with chamfered corners and 4 M4 corner holes.">60x40 mounting plate</button>
+          <span data-i18n="stage.emptyHint">Add a photo or sketch, or type a prompt in the chat.</span>
+          <button id="empty-photo" class="button primary"><svg><use href="#i-plus"/></svg><span data-i18n="stage.addPhoto">Add photo or sketch</span></button>
+          <div id="empty-prompts" aria-label="Example prompts" data-i18n-aria-label="aria.examplePrompts">
+            <button type="button" class="prompt-chip" data-prompt="Make an SG90 servo bracket with 4 M3 mounting holes." data-i18n="stage.promptSg90Label" data-i18n-prompt="stage.promptSg90">SG90 servo bracket</button>
+            <button type="button" class="prompt-chip" data-prompt="Make a 60x40x5 mm mounting plate with chamfered corners and 4 M4 corner holes." data-i18n="stage.promptPlateLabel" data-i18n-prompt="stage.promptPlate">60x40 mounting plate</button>
           </div>
         </div>
         <div id="empty-text" hidden>
           <span id="empty-label"></span>
-          <div id="build-progress" role="progressbar" aria-label="Build progress" aria-valuemin="0" aria-valuemax="100" hidden><div></div></div>
+          <div id="build-progress" role="progressbar" aria-label="Build progress" data-i18n-aria-label="aria.buildProgress" aria-valuemin="0" aria-valuemax="100" hidden><div></div></div>
         </div>
       </div>
-      <canvas id="gizmo" aria-label="View cube"></canvas>
+      <canvas id="gizmo" aria-label="View cube" data-i18n-aria-label="aria.viewCube"></canvas>
       <div id="measure" aria-live="polite" hidden></div>
       <div id="tools">
-        <button id="draw" class="icon" aria-label="Draw (D)" aria-pressed="false" title="Draw (D)"><svg><use href="#i-pen"/></svg></button>
-        <button id="fit" class="icon" aria-label="Fit view (F)" title="Fit view (F)"><svg><use href="#i-fit"/></svg></button>
-        <button id="section" class="icon" aria-label="Section (X)" aria-pressed="false" title="Section (X)"><svg><use href="#i-section"/></svg></button>
+        <button id="draw" class="icon" aria-label="Draw (D)" aria-pressed="false" title="Draw (D)" data-i18n-aria-label="stage.draw" data-i18n-title="stage.draw"><svg><use href="#i-pen"/></svg></button>
+        <button id="fit" class="icon" aria-label="Fit view (F)" title="Fit view (F)" data-i18n-aria-label="stage.fit" data-i18n-title="stage.fit"><svg><use href="#i-fit"/></svg></button>
+        <button id="section" class="icon" aria-label="Section (X)" aria-pressed="false" title="Section (X)" data-i18n-aria-label="stage.section" data-i18n-title="stage.section"><svg><use href="#i-section"/></svg></button>
         <div id="section-bar" hidden>
-          <div class="segmented" role="group" aria-label="Section plane">
+          <div class="segmented" role="group" aria-label="Section plane" data-i18n-aria-label="aria.sectionPlane">
             <button type="button" data-plane="XY" aria-pressed="false">XY</button>
             <button type="button" data-plane="YZ" aria-pressed="false">YZ</button>
             <button type="button" data-plane="ZX" aria-pressed="false">ZX</button>
-            <button type="button" data-plane="face" aria-pressed="false" title="Parallel to a flat face">Face</button>
+            <button type="button" data-plane="face" aria-pressed="false" title="Parallel to a flat face" data-i18n="stage.sectionFace" data-i18n-title="stage.sectionFaceTitle">Face</button>
           </div>
-          <input id="section-range" type="range" aria-label="Section offset">
-          <input id="section-at" type="number" step="any" aria-label="Section offset in mm">
+          <input id="section-range" type="range" aria-label="Section offset" data-i18n-aria-label="aria.sectionOffset">
+          <input id="section-at" type="number" step="any" aria-label="Section offset in mm" data-i18n-aria-label="aria.sectionOffsetMm">
           <span class="unit">mm</span>
-          <button id="section-flip" type="button" class="icon" aria-label="Flip side" title="Flip side"><svg><use href="#i-flip"/></svg></button>
+          <button id="section-flip" type="button" class="icon" aria-label="Flip side" title="Flip side" data-i18n-aria-label="stage.sectionFlip" data-i18n-title="stage.sectionFlip"><svg><use href="#i-flip"/></svg></button>
           <span id="section-name"></span>
         </div>
       </div>
     </main>
     </div>
 
-    <aside id="chat" aria-label="Conversation">
+    <aside id="chat" aria-label="Conversation" data-i18n-aria-label="aria.conversation">
       <header>
         <button id="agent" type="button" class="button" aria-haspopup="menu" aria-expanded="false" hidden><span id="agent-name"></span><svg><use href="#i-chevron"/></svg></button>
         <span class="spacer"></span>
-        <button id="open-history" class="icon" aria-label="Past sessions" title="Past sessions"><svg><use href="#i-history"/></svg></button>
-        <button id="new-session" class="icon" aria-label="New session" title="New session"><svg><use href="#i-plus"/></svg></button>
+        <button id="open-history" class="icon" aria-label="Past sessions" title="Past sessions" data-i18n-aria-label="chat.pastSessions" data-i18n-title="chat.pastSessions"><svg><use href="#i-history"/></svg></button>
+        <button id="new-session" class="icon" aria-label="New session" title="New session" data-i18n-aria-label="chat.newSession" data-i18n-title="chat.newSession"><svg><use href="#i-plus"/></svg></button>
       </header>
       <div id="no-agent" hidden>
-        <p>No agent CLI found. Install one, log in to it, then check again.</p>
+        <p data-i18n="chat.noAgent">No agent CLI found. Install one, log in to it, then check again.</p>
         <div id="no-agent-list"></div>
-        <button id="agents-check" type="button" class="button">Check again</button>
+        <button id="agents-check" type="button" class="button" data-i18n="chat.checkAgain">Check again</button>
         <div id="no-agent-error" role="alert" hidden></div>
       </div>
       <div id="log" aria-live="polite"></div>
@@ -193,66 +193,67 @@
         <div id="added"></div>
         <div id="refs"></div>
         <div id="queued" hidden></div>
-        <textarea id="input" rows="2" placeholder="Pin the model with the pen (D), then describe the change" aria-label="Feedback"></textarea>
+        <textarea id="input" rows="2" placeholder="Pin the model with the pen (D), then describe the change" aria-label="Feedback" data-i18n-placeholder="chat.inputPlaceholder" data-i18n-aria-label="aria.feedback"></textarea>
         <div id="actions">
-          <button id="model" type="button" class="button pick" aria-haspopup="dialog" aria-expanded="false" title="Model and thinking" hidden><span></span><svg><use href="#i-chevron"/></svg></button>
-          <button id="mic" type="button" class="icon" aria-label="Talk (hold Space)" title="Talk (hold Space)"><svg><use href="#i-mic"/></svg></button>
-          <button id="send" type="submit" class="icon primary" aria-label="Send" title="Send"><svg><use href="#i-send"/></svg></button>
+          <button id="model" type="button" class="button pick" aria-haspopup="dialog" aria-expanded="false" title="Model and thinking" data-i18n-title="chat.modelAndThinking" hidden><span></span><svg><use href="#i-chevron"/></svg></button>
+          <button id="mic" type="button" class="icon" aria-label="Talk (hold Space)" title="Talk (hold Space)" data-i18n-aria-label="chat.talk" data-i18n-title="chat.talk"><svg><use href="#i-mic"/></svg></button>
+          <button id="send" type="submit" class="icon primary" aria-label="Send" title="Send" data-i18n-aria-label="chat.send" data-i18n-title="chat.send"><svg><use href="#i-send"/></svg></button>
         </div>
         <div id="mic-error" role="alert" hidden></div>
       </form>
     </aside>
   </div>
-  <dialog id="picker" aria-label="Open project">
+  <dialog id="picker" aria-label="Open project" data-i18n-aria-label="files.openProject">
     <form id="picker-form">
-      <button id="picker-up" type="button" class="icon" aria-label="Parent folder" title="Parent folder"><svg><use href="#i-up"/></svg></button>
-      <input id="picker-path" aria-label="Folder path" spellcheck="false" autocomplete="off">
-      <button id="picker-close" type="button" class="icon" aria-label="Close" title="Close"><svg><use href="#i-x"/></svg></button>
+      <button id="picker-up" type="button" class="icon" aria-label="Parent folder" title="Parent folder" data-i18n-aria-label="files.parentFolder" data-i18n-title="files.parentFolder"><svg><use href="#i-up"/></svg></button>
+      <input id="picker-path" aria-label="Folder path" data-i18n-aria-label="aria.folderPath" spellcheck="false" autocomplete="off">
+      <button id="picker-close" type="button" class="icon" aria-label="Close" title="Close" data-i18n-aria-label="common.close" data-i18n-title="common.close"><svg><use href="#i-x"/></svg></button>
     </form>
     <div id="picker-list"></div>
     <footer>
       <div id="picker-error" role="alert" hidden></div>
-      <button id="picker-open" type="button" class="button primary">Open</button>
+      <button id="picker-open" type="button" class="button primary" data-i18n="common.open">Open</button>
     </footer>
   </dialog>
-  <dialog id="call-edit" class="sheet calls-panel" aria-label="Edit feature">
+  <dialog id="call-edit" class="sheet calls-panel" aria-label="Edit feature" data-i18n-aria-label="aria.editFeature">
     <header>
       <span class="name" id="call-edit-title"></span>
-      <button id="call-edit-close" type="button" class="icon" aria-label="Close" title="Close"><svg><use href="#i-x"/></svg></button>
+      <button id="call-edit-close" type="button" class="icon" aria-label="Close" title="Close" data-i18n-aria-label="common.close" data-i18n-title="common.close"><svg><use href="#i-x"/></svg></button>
     </header>
     <div id="call-edit-body" class="calls"></div>
     <footer>
       <div id="call-edit-error" class="calls-error" role="alert" hidden></div>
-      <button id="call-edit-apply" type="button" class="button primary">Apply</button>
+      <button id="call-edit-apply" type="button" class="button primary" data-i18n="common.apply">Apply</button>
     </footer>
   </dialog>
-  <dialog id="sent-image" aria-label="Sent image">
-    <button type="button" aria-label="Close" title="Close"><img alt=""></button>
+  <dialog id="sent-image" aria-label="Sent image" data-i18n-aria-label="aria.sentImage">
+    <button type="button" aria-label="Close" title="Close" data-i18n-aria-label="common.close" data-i18n-title="common.close"><img alt=""></button>
   </dialog>
 
-  <dialog id="history" class="sheet" aria-label="Past sessions">
+  <dialog id="history" class="sheet" aria-label="Past sessions" data-i18n-aria-label="chat.pastSessions">
     <header>
-      <span class="name">Past sessions</span>
-      <button id="history-close" type="button" class="icon" aria-label="Close" title="Close"><svg><use href="#i-x"/></svg></button>
+      <span class="name" data-i18n="chat.pastSessions">Past sessions</span>
+      <button id="history-close" type="button" class="icon" aria-label="Close" title="Close" data-i18n-aria-label="common.close" data-i18n-title="common.close"><svg><use href="#i-x"/></svg></button>
     </header>
     <div id="history-list"></div>
     <div id="history-error" role="alert" hidden></div>
   </dialog>
-  <dialog id="settings" class="sheet" aria-label="Settings">
+  <dialog id="settings" class="sheet" aria-label="Settings" data-i18n-aria-label="settings.title">
     <header>
-      <span class="name">Settings</span>
-      <button id="settings-close" type="button" class="icon" aria-label="Close" title="Close"><svg><use href="#i-x"/></svg></button>
+      <span class="name" data-i18n="settings.title">Settings</span>
+      <button id="settings-close" type="button" class="icon" aria-label="Close" title="Close" data-i18n-aria-label="common.close" data-i18n-title="common.close"><svg><use href="#i-x"/></svg></button>
     </header>
-    <div id="settings-tabs" role="tablist" aria-label="Settings sections">
-      <button type="button" role="tab" data-tab="view" aria-selected="true" aria-controls="settings-view">View</button>
-      <button type="button" role="tab" data-tab="agent" aria-selected="false" aria-controls="settings-agent">Agent</button>
+    <div id="settings-tabs" role="tablist" aria-label="Settings sections" data-i18n-aria-label="aria.settingsSections">
+      <button type="button" role="tab" data-tab="view" aria-selected="true" aria-controls="settings-view" data-i18n="settings.tabView">View</button>
+      <button type="button" role="tab" data-tab="agent" aria-selected="false" aria-controls="settings-agent" data-i18n="settings.tabAgent">Agent</button>
+      <button type="button" role="tab" data-tab="general" aria-selected="false" aria-controls="settings-general" data-i18n="settings.tabGeneral">General</button>
     </div>
     <div id="settings-body">
-      <section id="settings-view" class="settings-panel" role="tabpanel" aria-label="View">
+      <section id="settings-view" class="settings-panel" role="tabpanel" aria-label="View" data-i18n-aria-label="settings.tabView">
         <div class="settings-group">
           <div class="settings-row">
-            <span>Mouse controls</span>
-            <div class="segmented" role="group" aria-label="Mouse controls">
+            <span data-i18n="settings.mouseControls">Mouse controls</span>
+            <div class="segmented" role="group" aria-label="Mouse controls" data-i18n-aria-label="settings.mouseControls">
               <button type="button" data-mouse="vibecad" aria-pressed="true">Vibecad</button>
               <button type="button" data-mouse="catia" aria-pressed="false">CATIA</button>
             </div>
@@ -261,77 +262,85 @@
         </div>
         <div class="settings-group">
           <div class="settings-row">
-            <span>Rotation mode</span>
-            <div class="segmented" role="group" aria-label="Rotation mode">
-              <button type="button" data-rotation="turntable" aria-pressed="true">Turntable</button>
-              <button type="button" data-rotation="trackball" aria-pressed="false">Trackball</button>
+            <span data-i18n="settings.rotationMode">Rotation mode</span>
+            <div class="segmented" role="group" aria-label="Rotation mode" data-i18n-aria-label="settings.rotationMode">
+              <button type="button" data-rotation="turntable" aria-pressed="true" data-i18n="settings.turntable">Turntable</button>
+              <button type="button" data-rotation="trackball" aria-pressed="false" data-i18n="settings.trackball">Trackball</button>
             </div>
           </div>
           <div id="settings-rotation-hint" class="settings-hint"></div>
         </div>
       </section>
-      <section id="settings-agent" class="settings-panel settings-grid" role="tabpanel" aria-label="Agent" hidden>
-        <label for="settings-agent-pick">Agent</label>
+      <section id="settings-agent" class="settings-panel settings-grid" role="tabpanel" aria-label="Agent" data-i18n-aria-label="settings.tabAgent" hidden>
+        <label for="settings-agent-pick" data-i18n="settings.agent">Agent</label>
         <select id="settings-agent-pick"></select>
-        <label for="settings-model-pick">Model</label>
+        <label for="settings-model-pick" data-i18n="settings.model">Model</label>
         <select id="settings-model-pick"></select>
-        <label for="settings-effort-pick">Thinking level</label>
+        <label for="settings-effort-pick" data-i18n="settings.thinkingLevel">Thinking level</label>
         <select id="settings-effort-pick"></select>
+      </section>
+      <section id="settings-general" class="settings-panel settings-grid" role="tabpanel" aria-label="General" data-i18n-aria-label="settings.tabGeneral" hidden>
+        <label for="settings-language-pick" data-i18n="settings.language">Language</label>
+        <select id="settings-language-pick">
+          <option value="auto" data-i18n="settings.langAuto">Auto (System)</option>
+          <option value="en" data-i18n="settings.langEn">English</option>
+          <option value="ko" data-i18n="settings.langKo">한국어</option>
+        </select>
       </section>
       <div id="settings-error" role="alert" hidden></div>
     </div>
     <footer class="sheet-footer">
-      <button id="restart-onboarding" type="button" class="button ghost"><svg><use href="#i-reset"/></svg>Restart onboarding</button>
+      <button id="restart-onboarding" type="button" class="button ghost"><svg><use href="#i-reset"/></svg><span data-i18n="settings.restartOnboarding">Restart onboarding</span></button>
     </footer>
   </dialog>
-  <dialog id="onboarding" aria-label="Welcome to Vibecad">
+  <dialog id="onboarding" aria-label="Welcome to Vibecad" data-i18n-aria-label="aria.welcome">
     <div id="onboarding-top" class="onb-top">
-      <button id="onboarding-skip" type="button" class="button ghost">Skip</button>
+      <button id="onboarding-skip" type="button" class="button ghost" data-i18n="common.skip">Skip</button>
     </div>
     <div id="onboarding-body">
       <section class="onboarding-panel onb-welcome" data-step="0">
         <div class="onb-hero-glow" aria-hidden="true"></div>
         <img class="onb-hero-icon" src="/assets/icon.png" alt="Vibecad" width="84" height="84">
         <div class="onb-welcome-copy">
-          <h2>Welcome to Vibecad</h2>
-          <p class="onb-sub">Design 3D parts in TypeScript with your coding agent.</p>
+          <h2 data-i18n="onboarding.welcomeTitle">Welcome to Vibecad</h2>
+          <p class="onb-sub" data-i18n="onboarding.welcomeSub">Design 3D parts in TypeScript with your coding agent.</p>
         </div>
-        <button id="onboarding-start" type="button" class="button primary onb-cta">Get Started<svg><use href="#i-arrow-right"/></svg></button>
+        <button id="onboarding-start" type="button" class="button primary onb-cta"><span data-i18n="onboarding.getStarted">Get Started</span><svg><use href="#i-arrow-right"/></svg></button>
       </section>
       <section class="onboarding-panel" data-step="1" hidden>
         <div class="onb-head-block">
           <div class="onb-title-row">
-            <h2>First, let&rsquo;s connect an agent.</h2>
+            <h2 data-i18n="onboarding.agentTitle">First, let&rsquo;s connect an agent.</h2>
           </div>
-          <p class="onb-sub">Vibecad works with Claude Code or Codex installed on your computer.</p>
+          <p class="onb-sub" data-i18n="onboarding.agentSub">Vibecad works with Claude Code or Codex installed on your computer.</p>
         </div>
-        <div id="onboarding-agents" role="radiogroup" aria-label="Agent"></div>
+        <div id="onboarding-agents" role="radiogroup" aria-label="Agent" data-i18n-aria-label="settings.agent"></div>
         <div class="onb-recheck-row">
-          <button id="onboarding-agents-check" type="button" class="button ghost"><svg><use href="#i-reset"/></svg>Recheck agents</button>
+          <button id="onboarding-agents-check" type="button" class="button ghost"><svg><use href="#i-reset"/></svg><span data-i18n="onboarding.recheckAgents">Recheck agents</span></button>
         </div>
       </section>
       <section class="onboarding-panel" data-step="2" hidden>
         <div class="onb-title-row">
-          <h2>Which view style do you prefer?</h2>
+          <h2 data-i18n="onboarding.viewTitle">Which view style do you prefer?</h2>
         </div>
-        <div id="onboarding-view-presets" class="onb-card-grid" role="radiogroup" aria-label="View style"></div>
+        <div id="onboarding-view-presets" class="onb-card-grid" role="radiogroup" aria-label="View style" data-i18n-aria-label="aria.viewStyle"></div>
       </section>
       <section class="onboarding-panel" data-step="3" hidden>
         <div class="onb-title-row">
-          <h2>How would you like to start?</h2>
+          <h2 data-i18n="onboarding.startTitle">How would you like to start?</h2>
         </div>
         <div id="onboarding-start-actions">
           <button id="onboarding-sample" type="button" class="onb-action primary">
             <span class="onb-action-icon"><svg><use href="#i-assembly"/></svg></span>
             <span class="onb-action-text">
-              <strong>Try sample project</strong>
+              <strong data-i18n="onboarding.trySample">Try sample project</strong>
             </span>
             <span class="onb-action-tail"><svg><use href="#i-arrow-right"/></svg></span>
           </button>
           <button id="onboarding-open" type="button" class="onb-action">
             <span class="onb-action-icon"><svg><use href="#i-folder"/></svg></span>
             <span class="onb-action-text">
-              <strong>Open folder</strong>
+              <strong data-i18n="onboarding.openFolder">Open folder</strong>
             </span>
             <span class="onb-action-tail"><svg><use href="#i-arrow-right"/></svg></span>
           </button>
@@ -341,21 +350,21 @@
     </div>
     <footer class="onb-footer">
       <div class="onb-footer-left">
-        <button id="onboarding-back" type="button" class="icon" aria-label="Back" title="Back" hidden><svg><use href="#i-arrow-left"/></svg></button>
+        <button id="onboarding-back" type="button" class="icon" aria-label="Back" title="Back" data-i18n-aria-label="common.back" data-i18n-title="common.back" hidden><svg><use href="#i-arrow-left"/></svg></button>
       </div>
-      <div id="onboarding-steps" role="status" aria-label="Step 1 of 4">
+      <div id="onboarding-steps" role="status" aria-label="Step 1 of 4" data-i18n-aria-label="onboarding.stepOf">
         <span class="onb-ind" data-step="0" aria-current="step"></span>
         <span class="onb-ind" data-step="1"></span>
         <span class="onb-ind" data-step="2"></span>
         <span class="onb-ind" data-step="3"></span>
       </div>
       <div class="onb-footer-right">
-        <button id="onboarding-next" type="button" class="button primary" hidden>Next<svg><use href="#i-arrow-right"/></svg></button>
+        <button id="onboarding-next" type="button" class="button primary" hidden><span data-i18n="common.next">Next</span><svg><use href="#i-arrow-right"/></svg></button>
       </div>
     </footer>
   </dialog>
   <div id="agent-menu" class="menu" role="menu" hidden></div>
-  <div id="model-pop" role="dialog" tabindex="-1" aria-label="Model and thinking" hidden>
+  <div id="model-pop" role="dialog" tabindex="-1" aria-label="Model and thinking" data-i18n-aria-label="chat.modelAndThinking" hidden>
     <div id="effort-view">
       <div class="head">
         <span></span>
@@ -363,15 +372,15 @@
           <button id="model-list-open" type="button" aria-haspopup="menu"><span></span><svg><use href="#i-chevron"/></svg></button>
           <div id="effort-name"></div>
         </div>
-        <button id="effort-reset" type="button" class="icon" aria-label="Default thinking" title="Default thinking"><svg><use href="#i-reset"/></svg></button>
+        <button id="effort-reset" type="button" class="icon" aria-label="Default thinking" title="Default thinking" data-i18n-aria-label="chat.defaultThinking" data-i18n-title="chat.defaultThinking"><svg><use href="#i-reset"/></svg></button>
       </div>
-      <div id="effort-slider" role="slider" tabindex="0" aria-label="Thinking"></div>
+      <div id="effort-slider" role="slider" tabindex="0" aria-label="Thinking" data-i18n-aria-label="aria.thinking"></div>
     </div>
     <div id="model-list" hidden></div>
   </div>
   <div id="file-menu" role="menu" hidden>
-    <button type="button" class="row" role="menuitem" data-format="step">Export STEP</button>
-    <button type="button" class="row" role="menuitem" data-format="stl">Export STL</button>
+    <button type="button" class="row" role="menuitem" data-format="step" data-i18n="files.exportStep">Export STEP</button>
+    <button type="button" class="row" role="menuitem" data-format="stl" data-i18n="files.exportStl">Export STL</button>
   </div>
   <script type="module" src="/viewer/main.js"></script>
 </body>

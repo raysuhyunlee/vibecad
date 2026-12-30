@@ -447,6 +447,7 @@ async function main() {
       effort: same ? config.effort : undefined,
       mouse: config.mouse,
       rotation: config.rotation,
+      language: config.language,
       onboarded: config.onboarded,
       warnings,
       socket: o.socket,

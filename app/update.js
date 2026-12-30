@@ -34,6 +34,60 @@ function whatsNew(html) {
   return out.textContent.trim() ? out : null;
 }
 
+/** Minimal safe markdown renderer for localized release-notes.json entries. */
+function appendInline(el, text) {
+  const re = /`([^`]+)`|\*\*([^*]+)\*\*|\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g;
+  let last = 0, m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) el.append(document.createTextNode(text.slice(last, m.index)));
+    if (m[1] != null) {
+      const code = document.createElement("code");
+      code.textContent = m[1];
+      el.append(code);
+    } else if (m[2] != null) {
+      const strong = document.createElement("strong");
+      strong.textContent = m[2];
+      el.append(strong);
+    } else {
+      const a = document.createElement("a");
+      a.href = m[4];
+      a.textContent = m[3];
+      el.append(a);
+    }
+    last = re.lastIndex;
+  }
+  if (last < text.length) el.append(document.createTextNode(text.slice(last)));
+}
+function renderMarkdown(md) {
+  const out = document.createDocumentFragment();
+  let list = null;
+  for (const raw of String(md).split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) { list = null; continue; }
+    if (/^#{1,6}\s+/.test(line)) { list = null; continue; }
+    const bullet = line.match(/^[-*]\s+(.*)$/);
+    if (bullet) {
+      if (!list) { list = document.createElement("ul"); out.append(list); }
+      const li = document.createElement("li");
+      appendInline(li, bullet[1]);
+      list.append(li);
+    } else {
+      list = null;
+      const p = document.createElement("p");
+      appendInline(p, line);
+      out.append(p);
+    }
+  }
+  return out.textContent.trim() ? out : null;
+}
+
+let strings = {};
+function ut(key, fallback, vars) {
+  let out = strings[key] ?? fallback;
+  if (vars) for (const [k, v] of Object.entries(vars)) out = out.replaceAll(`{${k}}`, String(v));
+  return out;
+}
+
 // The window fits its content, up to the main process's limit, past which the notes scroll.
 function fit() {
   const fixed = document.querySelector("header").offsetHeight + document.querySelector("footer").offsetHeight;
@@ -53,8 +107,12 @@ function setState({ phase, percent, message }) {
   progress.firstElementChild.style.width = `${value}%`;
   progress.setAttribute("aria-valuenow", String(value));
   install.disabled = busy;
-  install.textContent = phase === "downloading" ? `Downloading... ${value}%` : phase === "installing" ? "Installing..." : "Install and Restart";
-  later.textContent = busy ? "Cancel" : "Later";
+  install.textContent = phase === "downloading"
+    ? ut("update.downloading", `Downloading... ${value}%`, { percent: value })
+    : phase === "installing"
+      ? ut("update.installing", "Installing...")
+      : ut("update.install", "Install and Restart");
+  later.textContent = busy ? ut("common.cancel", "Cancel") : ut("update.later", "Later");
   later.disabled = phase === "installing";
 }
 
@@ -65,8 +123,17 @@ api.onState(setState);
 
 (async () => {
   const info = await api.info();
+  strings = info.strings ?? {};
+  const locale = info.locale ?? "en";
+  document.documentElement.lang = locale;
+  document.title = ut("update.windowTitle", "Vibecad Update");
+  document.querySelector("header h1").textContent = ut("update.heading", "New version is out!");
+  notes.setAttribute("aria-label", ut("aria.whatsNew", "What's New"));
+  progress.setAttribute("aria-label", ut("aria.updateProgress", "Update progress"));
+  later.textContent = ut("update.later", "Later");
+  install.textContent = ut("update.install", "Install and Restart");
   document.getElementById("version").textContent = `Vibecad ${info.version}`;
-  const section = info.notes ? whatsNew(info.notes) : null;
+  const section = info.localizedNotes ? renderMarkdown(info.localizedNotes) : (info.notes ? whatsNew(info.notes) : null);
   if (section) {
     notes.append(section);
     notes.hidden = false;

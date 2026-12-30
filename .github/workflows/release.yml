@@ -43,6 +43,13 @@ jobs:
           $changes
           EOF
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$version" --generate-notes --notes-file "$RUNNER_TEMP/release-notes.md"
+          # Upload a starter release-notes.json asset for localized in-app update notes (edited before publishing).
+          node -e '
+            const fs = require("fs");
+            const notes = { ko: process.argv[1] };
+            fs.writeFileSync(process.argv[2], JSON.stringify(notes, null, 2) + "\n");
+          ' "$changes" "$RUNNER_TEMP/release-notes.json"
+          gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP/release-notes.json" --clobber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}

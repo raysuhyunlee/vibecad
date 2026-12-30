@@ -15,14 +15,18 @@ export interface Config {
   mouse?: Mouse;
   /** How a drag turns the view: "turntable" (default) or "trackball". */
   rotation?: Rotation;
+  /** UI language: "auto" (default, follows system locale), "en", or "ko". */
+  language?: Language;
   /** True once the person finishes or skips the welcome onboarding. */
   onboarded?: boolean;
 }
 
 export const MICE = ["vibecad", "catia"] as const;
 export const ROTATIONS = ["turntable", "trackball"] as const;
+export const LANGUAGES = ["auto", "en", "ko"] as const;
 export type Mouse = (typeof MICE)[number];
 export type Rotation = (typeof ROTATIONS)[number];
+export type Language = (typeof LANGUAGES)[number];
 
 const VALID: Record<keyof Config, [(v: unknown) => boolean, string]> = {
   agent: [(v) => typeof v === "string", "a string"],
@@ -30,6 +34,7 @@ const VALID: Record<keyof Config, [(v: unknown) => boolean, string]> = {
   effort: [(v) => typeof v === "string", "a string"],
   mouse: [(v) => MICE.includes(v as Mouse), MICE.map((m) => `"${m}"`).join(" or ")],
   rotation: [(v) => ROTATIONS.includes(v as Rotation), ROTATIONS.map((r) => `"${r}"`).join(" or ")],
+  language: [(v) => LANGUAGES.includes(v as Language), LANGUAGES.map((l) => `"${l}"`).join(", ")],
   onboarded: [(v) => typeof v === "boolean", "a boolean"],
 };
 
@@ -75,6 +80,13 @@ export function saveView(mouse: Mouse, rotation: Rotation) {
   delete file.mouse;
   delete file.rotation;
   writeFile({ ...file, ...(mouse !== "vibecad" && { mouse }), ...(rotation !== "turntable" && { rotation }) });
+}
+
+/** Saves the UI language picked in the app; "auto" drops its key. */
+export function saveLanguage(language: Language) {
+  const file = readFile();
+  delete file.language;
+  writeFile({ ...file, ...(language !== "auto" && { language }) });
 }
 
 /** Saves whether the welcome onboarding has been finished or skipped; false drops the key. */
