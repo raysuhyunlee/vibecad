@@ -1,0 +1,13 @@
+# Triggers a tryvibecad.com rebuild on Vercel when a GitHub release is published.
+name: deploy-site
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  trigger-vercel:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger tryvibecad.com redeploy
+        run: curl -fsS -X POST "${{ secrets.TRYVIBECAD_DEPLOY_HOOK }}"
